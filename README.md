@@ -37,6 +37,21 @@ STRAVA_REDIRECT_URI=http://127.0.0.1:8765/callback
 
 All `*.secret` files are gitignored so credentials stay local. The OAuth flow requests `activity:read_all`, which is needed to include activities marked **Only You**. Tokens are stored in `scratch/strava/tokens.json` with owner-only permissions and are never committed.
 
+## Workflow
+
+Refresh the local vault and rebuild the reports after new tours or run-list changes:
+
+```bash
+uv run ski-vault strava auth       # once per machine, or when tokens expire
+uv run ski-vault strava sync       # resumable download of activities and GPX
+uv run ski-vault storage build     # rebuild Parquet tables and DuckDB views
+uv run ski-vault tracks classify --local-date 2025-01-02 --direction
+uv run ski-vault tracks areas
+uv run ski-vault tracks report
+```
+
+`strava sync` defaults to `BackcountrySki`; repeat `--sport-type` for other sports. It writes raw activity JSON, streams, and generated GPX under `data/strava-raw`. Run `storage build` after syncing so the classification and report commands see the new tracks.
+
 ## Commands
 
 Authorize this machine and download activities:
@@ -106,6 +121,17 @@ uv run ski-vault tracks areas --local-date 2025-01-02
 
 `tracks areas` includes every track by default; `--activity-id`, `--local-date`, and `--title` narrow the set. Each track counts once per area, regardless of how many runs it matches there. Areas use the GeoJSON folder title resolved through `folderId`; run-list files without folders fall back to their source filename. The report includes total distinct areas, visits per area, unique matched runs, source files, first/last visit dates, and the individual activities behind each count. `--min-run-coverage`, `--buffer-feet`, and `--buffer-meters` use the same definitions as `tracks classify`.
 
+Report outings and vertical gain by local calendar year and broad area:
+
+```bash
+uv run ski-vault tracks report
+uv run ski-vault tracks report --output scratch/outing_report.csv
+```
+
+Total outings come from `activities.parquet`, including activities without a GPS track. The year comes from Strava's local start date. Vertical gain comes from Strava's `total_elevation_gain_m`; missing values count as zero. The report includes both meters and feet.
+
+Area outings use the same fast spatial match as `tracks areas`, grouped into broad areas. `Crystal_Area_Tours.json` and `Scott_s_opus__you_will_need_skins.json` map to **Crystal**, and `Snoqualmie_Area_Tours.json` maps to **Snoqualmie**. Other files fall back to their filename. Each outing counts once in the yearly total and once per area, so an outing matching multiple areas appears in each; unmatched outings and their vertical gain are shown separately.
+
 Summarize the local GeoJSON run lists and check their geometries:
 
 ```bash
@@ -138,7 +164,10 @@ data/
 
 scratch/
 ├── strava/tokens.json           # OAuth credentials, owner-only permissions
-└── area_summary.json
+├── area_summary.json
+├── track_classification.json
+├── track_areas.json
+└── outing_report.json
 ```
 
 The `tracks` table uses 2D LineStrings for spatial intersections. Elevation and sensor data remain in the raw GPX and streams. `run_lists` keeps its source filename and the complete source properties as JSON so overlapping run-list files remain distinguishable.

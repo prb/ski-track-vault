@@ -14,7 +14,7 @@ import csv
 import json
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from io import StringIO
@@ -35,7 +35,13 @@ from ski_track_vault.files import write_json, write_text
 
 TARGET_CRS = "EPSG:32610"
 FEET_TO_METERS = 0.3048
+METERS_TO_FEET = 1 / FEET_TO_METERS
 DEFAULT_BUFFER_FEET = 200.0
+DEFAULT_REGION_BY_SOURCE = {
+    "Crystal_Area_Tours.json": "Crystal",
+    "Scott_s_opus__you_will_need_skins.json": "Crystal",
+    "Snoqualmie_Area_Tours.json": "Snoqualmie",
+}
 DISTANCE_SAMPLE_SPACING_M = 25.0
 DIRECTION_MAX_GAP_S = 180.0
 DIRECTION_MIN_VERTICAL_M = 15.0
@@ -205,6 +211,23 @@ def _resolve_buffer_m(buffer_feet: float, buffer_meters: float | None) -> float:
     return buffer_m
 
 
+def region_for_source_file(
+    source_file: str,
+    region_by_source: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve a broad area name for a run-list source file."""
+    if region_by_source is not None and source_file in region_by_source:
+        return region_by_source[source_file]
+    if source_file in DEFAULT_REGION_BY_SOURCE:
+        return DEFAULT_REGION_BY_SOURCE[source_file]
+    stem = Path(source_file).stem
+    for suffix in ("_Area_Tours", "_Area"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    return stem.replace("_", " ")
+
+
 def select_tracks(
     derived_dir: Path,
     *,
@@ -212,6 +235,7 @@ def select_tracks(
     local_date: date | None = None,
     title: str | None = None,
     all_tracks: bool = False,
+    allow_missing_tracks: bool = False,
 ) -> list[TrackRecord]:
     """Select tracks by activity ID, Strava local date, or exact title.
 
@@ -277,6 +301,8 @@ def select_tracks(
         selected_id = _required_int(row.id)
         geometry = track_geometries.get(selected_id)
         if geometry is None:
+            if allow_missing_tracks:
+                continue
             raise ValueError(
                 f"Activity {selected_id} ({row.name}) has no GPS track in {tracks_path}"
             )
@@ -458,6 +484,7 @@ def classify_area_visits(
     buffer_feet: float = DEFAULT_BUFFER_FEET,
     buffer_meters: float | None = None,
     min_run_coverage: float = 0.0,
+    region_by_source: Mapping[str, str] | None = None,
 ) -> AreaVisitsReport:
     """Classify tracks and aggregate visits without distance calculations.
 
@@ -476,6 +503,7 @@ def classify_area_visits(
         local_date=local_date,
         title=title,
         all_tracks=True,
+        allow_missing_tracks=True,
     )
     candidates = load_run_candidates(derived_dir, areas_dir)
     tree = STRtree([candidate.geometry for candidate in candidates]) if candidates else None
@@ -504,8 +532,15 @@ def classify_area_visits(
                 run_coverage = _coverage_fraction(candidate.geometry, track_buffer)
                 if run_coverage < min_run_coverage:
                     continue
-            area_name = candidate.folder if candidate.folder is not None else candidate.area
-            key = (candidate.folder, area_name)
+            if region_by_source is not None:
+                area_name = region_for_source_file(
+                    candidate.source_file,
+                    region_by_source,
+                )
+                key: tuple[str | None, str] = (None, area_name)
+            else:
+                area_name = candidate.folder if candidate.folder is not None else candidate.area
+                key = (candidate.folder, area_name)
             runs_by_area.setdefault(key, set()).add(
                 (candidate.source_file, candidate.feature_index)
             )

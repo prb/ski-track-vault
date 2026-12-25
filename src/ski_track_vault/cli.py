@@ -12,6 +12,7 @@ from rich.table import Table
 from ski_track_vault.auth import authorize, get_access_token
 from ski_track_vault.classification import (
     DEFAULT_BUFFER_FEET,
+    METERS_TO_FEET,
     classify_area_visits,
     classify_tracks,
     write_area_visits_report,
@@ -19,6 +20,7 @@ from ski_track_vault.classification import (
 )
 from ski_track_vault.client import StravaClient, StravaError, StravaRateLimitError
 from ski_track_vault.geo import AreaSummary, summarize_area_directory
+from ski_track_vault.report import build_outing_report, write_outing_report
 from ski_track_vault.settings import Settings
 from ski_track_vault.storage import build_storage
 from ski_track_vault.sync import sync_activities
@@ -459,6 +461,110 @@ def tracks_areas_command(
     console.print(table)
     if len(report.areas) > limit:
         console.print(f"Showing {limit} of {len(report.areas)} areas; see {output}.")
+    console.print(f"Report: {output}")
+
+
+@tracks_app.command("report")
+def tracks_report_command(
+    buffer_feet: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-feet",
+            min=0.0,
+            help="Match tolerance in feet. Defaults to 200 ft (60.96 m).",
+        ),
+    ] = None,
+    buffer_meters: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-meters",
+            min=0.0,
+            help="Match tolerance in meters; overrides --buffer-feet.",
+        ),
+    ] = None,
+    min_run_coverage: Annotated[
+        float,
+        typer.Option(
+            "--min-run-coverage",
+            min=0.0,
+            max=1.0,
+            help="Count an area outing only when at least one run is covered this much.",
+        ),
+    ] = 0.0,
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="JSON or CSV outing report path."),
+    ] = Path("scratch/outing_report.json"),
+    derived_dir: Annotated[
+        Path | None,
+        typer.Option("--derived-dir", help="Directory containing derived Parquet tables."),
+    ] = None,
+    areas_dir: Annotated[
+        Path | None,
+        typer.Option("--areas-dir", help="Directory containing source GeoJSON run lists."),
+    ] = None,
+) -> None:
+    """Report outings and vertical gain by local year and broad area."""
+    if buffer_feet is not None and buffer_meters is not None:
+        console.print("Use only one of --buffer-feet and --buffer-meters.", style="red")
+        raise typer.Exit(1)
+    if buffer_feet is None and buffer_meters is None:
+        buffer_feet = DEFAULT_BUFFER_FEET
+
+    settings = Settings()
+    try:
+        report = build_outing_report(
+            derived_dir or settings.derived_dir,
+            areas_dir or settings.areas_dir,
+            buffer_feet=buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET,
+            buffer_meters=buffer_meters,
+            min_run_coverage=min_run_coverage,
+        )
+        write_outing_report(report, output)
+    except (OSError, ValueError) as error:
+        console.print(f"Outing report failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+    total_vertical_ft = report.total_vertical_gain_m * METERS_TO_FEET
+    console.print(
+        f"{report.total_outings} outings, "
+        f"{report.total_vertical_gain_m:,.0f} m / {total_vertical_ft:,.0f} ft "
+        "of vertical gain."
+    )
+    table = Table(title="Outings by year")
+    table.add_column("Year")
+    table.add_column("Outings", justify="right")
+    for area in report.areas:
+        table.add_column(area.area, justify="right")
+    table.add_column("Unmatched", justify="right")
+    table.add_column("Vertical m", justify="right")
+    table.add_column("Vertical ft", justify="right")
+    for year in report.years:
+        areas_by_name = {area.area: area for area in year.areas}
+        row = [str(year.year), str(year.outing_count)]
+        row.extend(
+            str(areas_by_name[area.area].outing_count) if area.area in areas_by_name else "0"
+            for area in report.areas
+        )
+        row.extend(
+            [
+                str(year.unmatched_outing_count),
+                f"{year.vertical_gain_m:,.0f}",
+                f"{year.vertical_gain_m * METERS_TO_FEET:,.0f}",
+            ]
+        )
+        table.add_row(*row)
+    total_row = ["Total", str(report.total_outings)]
+    total_row.extend(str(area.outing_count) for area in report.areas)
+    total_row.extend(
+        [
+            str(report.unmatched_outing_count),
+            f"{report.total_vertical_gain_m:,.0f}",
+            f"{total_vertical_ft:,.0f}",
+        ]
+    )
+    table.add_row(*total_row)
+    console.print(table)
     console.print(f"Report: {output}")
 
 
