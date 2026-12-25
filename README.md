@@ -85,6 +85,17 @@ For each run the report contains:
 
 The default JSON report goes to `scratch/track_classification.json`. Use a `.csv` output suffix for a flat CSV with the same match fields. The table prints the highest-coverage runs first; `--min-run-coverage` filters small matches and `--limit` controls only the displayed row count.
 
+Add `--direction` to post-process each match with the ordered raw GPX track:
+
+```bash
+uv run ski-vault tracks classify --local-date 2025-01-02 --direction
+uv run ski-vault tracks classify --activity-id 123456789 --direction --raw-dir data/strava-raw
+```
+
+The spatial match still comes from the derived Parquet tables. Direction analysis then reads the GPX from `--raw-dir` (default `data/strava-raw`), splits the track into passes through the run buffer, and bridges gaps of up to 3 minutes. Elevation reversals of at least 15 m split separate ascent and descent passes; 15-point smoothing reduces GPS elevation noise.
+
+Each pass reports start/end times, duration, distance, signed elevation change, net ascent/descent, point count, and its position along the run. `direction` is `ascending`, `descending`, `flat`, or `unknown`. `run_direction` is `with_run` or `against_run` relative to the GeoJSON coordinate order, which is only meaningful if the run list was digitized in a consistent direction. The match-level `directions` field lists the distinct non-flat pass directions; coverage remains a whole-match geometric measurement.
+
 Summarize every area visited by the stored tracks, using the GeoJSON folder names:
 
 ```bash

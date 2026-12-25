@@ -15,15 +15,18 @@ import json
 import math
 import statistics
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from io import StringIO
+from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import geopandas as gpd
+import gpxpy
 import pandas as pd
 import shapely
+from pyproj import Transformer
 from shapely.geometry import LineString, MultiLineString, Point, box
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
@@ -34,7 +37,11 @@ TARGET_CRS = "EPSG:32610"
 FEET_TO_METERS = 0.3048
 DEFAULT_BUFFER_FEET = 200.0
 DISTANCE_SAMPLE_SPACING_M = 25.0
+DIRECTION_MAX_GAP_S = 180.0
+DIRECTION_MIN_VERTICAL_M = 15.0
+DIRECTION_SMOOTHING_POINTS = 15
 LINE_GEOMETRY_TYPES = frozenset({"LineString", "MultiLineString"})
+WGS84_TO_TARGET = Transformer.from_crs("EPSG:4326", TARGET_CRS, always_xy=True)
 
 
 @dataclass(frozen=True)
@@ -46,6 +53,35 @@ class TrackRecord:
     start_date: datetime | None
     local_date: date | None
     geometry: BaseGeometry
+    gpx_path: str | None = None
+
+
+@dataclass(frozen=True)
+class TrackPoint:
+    """One ordered, projected GPX point used for direction analysis."""
+
+    x: float
+    y: float
+    elevation_m: float | None
+    time: datetime | None
+
+
+@dataclass(frozen=True)
+class TrackPass:
+    """One continuous ascent, descent, or flat passage over a run."""
+
+    start_time: datetime | None
+    end_time: datetime | None
+    duration_s: float | None
+    distance_m: float
+    elevation_change_m: float | None
+    ascent_m: float
+    descent_m: float
+    direction: str
+    run_direction: str
+    start_run_position_m: float
+    end_run_position_m: float
+    point_count: int
 
 
 @dataclass(frozen=True)
@@ -79,6 +115,8 @@ class RunMatch:
     track_to_run_p95_m: float
     run_to_track_median_m: float
     run_to_track_p95_m: float
+    directions: tuple[str, ...] = ()
+    passes: tuple[TrackPass, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -198,6 +236,9 @@ def select_tracks(
         missing = ", ".join(sorted(missing_activity_columns))
         raise ValueError(f"{activities_path} is missing columns: {missing}")
     activities = activities[["id", "name", "start_date", "start_date_local"]]
+    has_gpx_path = "gpx_path" in activities.columns
+    if has_gpx_path:
+        activities = activities[["id", "name", "start_date", "start_date_local", "gpx_path"]]
     tracks = gpd.read_parquet(tracks_path)
     if tracks.crs is None:
         raise ValueError(f"{tracks_path} has no coordinate reference system")
@@ -246,6 +287,7 @@ def select_tracks(
                 start_date=_optional_datetime(row.start_date),
                 local_date=_optional_date(row.local_date),
                 geometry=geometry,
+                gpx_path=_optional_string(row.gpx_path) if has_gpx_path else None,
             )
         )
     return records
@@ -318,10 +360,19 @@ def classify_tracks(
     buffer_feet: float = DEFAULT_BUFFER_FEET,
     buffer_meters: float | None = None,
     min_run_coverage: float = 0.0,
+    include_direction: bool = False,
+    raw_dir: Path | None = None,
 ) -> ClassificationReport:
-    """Select tracks, compare them with run lists, and return a full report."""
+    """Select tracks, compare them with run lists, and return a full report.
+
+    When ``include_direction`` is true, the ordered GPX tracks under
+    ``raw_dir`` are post-processed to split each match into ascent/descent
+    passes.
+    """
     if not 0.0 <= min_run_coverage <= 1.0:
         raise ValueError("Minimum run coverage must be between 0 and 1")
+    if include_direction and raw_dir is None:
+        raise ValueError("Direction analysis requires --raw-dir")
     buffer_m = _resolve_buffer_m(buffer_feet, buffer_meters)
 
     tracks = select_tracks(
@@ -335,6 +386,21 @@ def classify_tracks(
     classifications = tuple(
         _classify_track(track, candidates, buffer_m, min_run_coverage) for track in tracks
     )
+    if include_direction:
+        assert raw_dir is not None
+        candidates_by_id = {
+            (candidate.source_file, candidate.feature_index): candidate for candidate in candidates
+        }
+        classifications = tuple(
+            _add_track_direction(
+                track,
+                classification,
+                candidates_by_id,
+                raw_dir,
+                buffer_m,
+            )
+            for track, classification in zip(tracks, classifications, strict=True)
+        )
     return ClassificationReport(
         generated_at=datetime.now(UTC),
         crs=TARGET_CRS,
@@ -769,6 +835,293 @@ def _classify_track(
     )
 
 
+def _add_track_direction(
+    track: TrackRecord,
+    classification: TrackClassification,
+    candidates_by_id: dict[tuple[str, int], RunCandidate],
+    raw_dir: Path,
+    buffer_m: float,
+) -> TrackClassification:
+    relative_gpx_path = track.gpx_path or f"activities/{track.activity_id}/track.gpx"
+    points = _read_gpx_track_points(raw_dir / relative_gpx_path)
+    if not points:
+        return classification
+
+    matches: list[RunMatch] = []
+    for match in classification.matches:
+        candidate = candidates_by_id.get((match.source_file, match.feature_index))
+        if candidate is None:
+            matches.append(match)
+            continue
+        passes = _track_passes(points, candidate.geometry, buffer_m)
+        matches.append(
+            replace(
+                match,
+                directions=_pass_directions(passes),
+                passes=passes,
+            )
+        )
+    return replace(classification, matches=tuple(matches))
+
+
+def _read_gpx_track_points(path: Path) -> list[TrackPoint]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Raw GPX track is missing: {path}")
+    with path.open(encoding="utf-8") as file:
+        gpx = gpxpy.parse(file)
+
+    points: list[TrackPoint] = []
+    for track in gpx.tracks:
+        for segment in track.segments:
+            for point in segment.points:
+                if point.latitude is None or point.longitude is None:
+                    continue
+                x, y = WGS84_TO_TARGET.transform(point.longitude, point.latitude)
+                points.append(
+                    TrackPoint(
+                        x=float(x),
+                        y=float(y),
+                        elevation_m=(
+                            float(point.elevation)
+                            if point.elevation is not None and math.isfinite(float(point.elevation))
+                            else None
+                        ),
+                        time=point.time,
+                    )
+                )
+    return points
+
+
+def _track_passes(
+    points: Sequence[TrackPoint],
+    run_geometry: BaseGeometry,
+    buffer_m: float,
+) -> tuple[TrackPass, ...]:
+    """Split a track into elevation-direction passes over one run."""
+    if len(points) < 2 or run_geometry.is_empty:
+        return ()
+    point_array = shapely.points([(point.x, point.y) for point in points])
+    distances = cast(
+        Sequence[float],
+        shapely.distance(point_array, run_geometry),
+    )
+    inside = [bool(distance <= buffer_m) for distance in distances]
+
+    passes: list[TrackPass] = []
+    for start, end in _inside_groups(points, inside):
+        group = list(points[start : end + 1])
+        for segment_start, segment_end, direction in _elevation_segments(
+            [point.elevation_m for point in group]
+        ):
+            segment = group[segment_start : segment_end + 1]
+            if len(segment) < 2:
+                continue
+            passes.append(_make_track_pass(segment, run_geometry, direction))
+    return tuple(passes)
+
+
+def _inside_groups(
+    points: Sequence[TrackPoint],
+    inside: Sequence[bool],
+) -> list[tuple[int, int]]:
+    """Group inside-buffer points, bridging short GPS gaps."""
+    groups: list[tuple[int, int]] = []
+    start: int | None = None
+    end: int | None = None
+    for index, is_inside in enumerate(inside):
+        if not is_inside:
+            continue
+        if start is None or end is None:
+            start = index
+            end = index
+            continue
+
+        gap_seconds: float | None = None
+        current_time = points[index].time
+        previous_time = points[end].time
+        if current_time is not None and previous_time is not None:
+            gap_seconds = (current_time - previous_time).total_seconds()
+        if gap_seconds is None:
+            should_merge = index - end <= DIRECTION_MAX_GAP_S
+        else:
+            should_merge = gap_seconds <= DIRECTION_MAX_GAP_S
+        if should_merge:
+            end = index
+        else:
+            groups.append((start, end))
+            start = index
+            end = index
+    if start is not None and end is not None:
+        groups.append((start, end))
+    return groups
+
+
+def _elevation_segments(
+    elevations: Sequence[float | None],
+) -> list[tuple[int, int, str]]:
+    """Split a pass at significant elevation reversals."""
+    point_count = len(elevations)
+    if point_count < 2:
+        return [(0, max(0, point_count - 1), "unknown")]
+    valid = [value for value in elevations if value is not None]
+    if len(valid) < 2:
+        return [(0, point_count - 1, "unknown")]
+
+    filled = _interpolate_missing(elevations)
+    smoothed = _moving_average(filled, DIRECTION_SMOOTHING_POINTS)
+    threshold = DIRECTION_MIN_VERTICAL_M
+    segments: list[tuple[int, int, str]] = []
+    direction = 0
+    segment_start = 0
+    extreme = 0
+
+    for index in range(1, point_count):
+        if direction == 0:
+            if smoothed[index] >= smoothed[extreme] + threshold:
+                direction = 1
+                extreme = index
+            elif smoothed[index] <= smoothed[extreme] - threshold:
+                direction = -1
+                extreme = index
+        elif direction == 1:
+            if smoothed[index] >= smoothed[extreme]:
+                extreme = index
+            elif smoothed[index] <= smoothed[extreme] - threshold:
+                segments.append((segment_start, extreme, "ascending"))
+                segment_start = extreme
+                direction = -1
+                extreme = index
+        else:
+            if smoothed[index] <= smoothed[extreme]:
+                extreme = index
+            elif smoothed[index] >= smoothed[extreme] + threshold:
+                segments.append((segment_start, extreme, "descending"))
+                segment_start = extreme
+                direction = 1
+                extreme = index
+
+    final_direction = {1: "ascending", -1: "descending", 0: "flat"}[direction]
+    segments.append((segment_start, point_count - 1, final_direction))
+    return [segment for segment in segments if segment[1] > segment[0]] or [
+        (0, point_count - 1, final_direction)
+    ]
+
+
+def _interpolate_missing(values: Sequence[float | None]) -> list[float]:
+    valid_indices = [index for index, value in enumerate(values) if value is not None]
+    if not valid_indices:
+        return [0.0] * len(values)
+
+    filled = [0.0] * len(values)
+    for position, index in enumerate(valid_indices):
+        value = values[index]
+        if value is None:
+            continue
+        filled[index] = value
+        if position + 1 >= len(valid_indices):
+            continue
+        next_index = valid_indices[position + 1]
+        next_value = values[next_index]
+        if next_value is None:
+            continue
+        for missing_index in range(index + 1, next_index):
+            fraction = (missing_index - index) / (next_index - index)
+            filled[missing_index] = value + (next_value - value) * fraction
+
+    first = valid_indices[0]
+    for index in range(first):
+        filled[index] = filled[first]
+    last = valid_indices[-1]
+    for index in range(last + 1, len(values)):
+        filled[index] = filled[last]
+    return filled
+
+
+def _moving_average(values: Sequence[float], window: int) -> list[float]:
+    if not values:
+        return []
+    width = max(1, min(window, len(values)))
+    half = width // 2
+    prefix = [0.0]
+    for value in values:
+        prefix.append(prefix[-1] + value)
+    averaged: list[float] = []
+    for index in range(len(values)):
+        start = max(0, index - half)
+        end = min(len(values), index + half + 1)
+        averaged.append((prefix[end] - prefix[start]) / (end - start))
+    return averaged
+
+
+def _make_track_pass(
+    points: Sequence[TrackPoint],
+    run_geometry: BaseGeometry,
+    direction: str,
+) -> TrackPass:
+    elevations = [point.elevation_m for point in points]
+    if any(value is not None for value in elevations):
+        filled = _interpolate_missing(elevations)
+        elevation_change = filled[-1] - filled[0]
+        ascent = max(0.0, elevation_change) if direction == "ascending" else 0.0
+        descent = max(0.0, -elevation_change) if direction == "descending" else 0.0
+    else:
+        elevation_change = None
+        ascent = 0.0
+        descent = 0.0
+
+    times = [point.time for point in points]
+    start_time = times[0]
+    end_time = times[-1]
+    duration_s = (
+        (end_time - start_time).total_seconds()
+        if start_time is not None and end_time is not None
+        else None
+    )
+    distance_m = sum(
+        math.hypot(current.x - previous.x, current.y - previous.y)
+        for previous, current in pairwise(points)
+    )
+    run_positions = [run_geometry.project(Point(point.x, point.y)) for point in points]
+    edge_count = max(1, min(5, len(run_positions) // 2))
+    start_position = statistics.median(run_positions[:edge_count])
+    end_position = statistics.median(run_positions[-edge_count:])
+    position_change = end_position - start_position
+    if position_change > 5.0:
+        run_direction = "with_run"
+    elif position_change < -5.0:
+        run_direction = "against_run"
+    else:
+        run_direction = "unknown"
+
+    return TrackPass(
+        start_time=start_time,
+        end_time=end_time,
+        duration_s=round(duration_s, 3) if duration_s is not None else None,
+        distance_m=round(distance_m, 3),
+        elevation_change_m=(round(elevation_change, 3) if elevation_change is not None else None),
+        ascent_m=round(ascent, 3),
+        descent_m=round(descent, 3),
+        direction=direction,
+        run_direction=run_direction,
+        start_run_position_m=round(start_position, 3),
+        end_run_position_m=round(end_position, 3),
+        point_count=len(points),
+    )
+
+
+def _pass_directions(passes: Sequence[TrackPass]) -> tuple[str, ...]:
+    directions: list[str] = []
+    for pass_ in passes:
+        if pass_.direction in {"ascending", "descending"} and pass_.direction not in directions:
+            directions.append(pass_.direction)
+    if directions:
+        return tuple(directions)
+    for pass_ in passes:
+        if pass_.direction not in directions:
+            directions.append(pass_.direction)
+    return tuple(directions)
+
+
 def _coverage_fraction(geometry: BaseGeometry, covering_geometry: BaseGeometry) -> float:
     """Return the fraction of a geometry's length inside another geometry."""
     length = geometry.length
@@ -857,6 +1210,26 @@ def _match_dict(match: RunMatch) -> dict[str, Any]:
         "track_to_run_p95_m": match.track_to_run_p95_m,
         "run_to_track_median_m": match.run_to_track_median_m,
         "run_to_track_p95_m": match.run_to_track_p95_m,
+        "directions": list(match.directions),
+        "pass_count": len(match.passes),
+        "passes": [_pass_dict(pass_) for pass_ in match.passes],
+    }
+
+
+def _pass_dict(pass_: TrackPass) -> dict[str, Any]:
+    return {
+        "start_time": pass_.start_time.isoformat() if pass_.start_time else None,
+        "end_time": pass_.end_time.isoformat() if pass_.end_time else None,
+        "duration_s": pass_.duration_s,
+        "distance_m": pass_.distance_m,
+        "elevation_change_m": pass_.elevation_change_m,
+        "ascent_m": pass_.ascent_m,
+        "descent_m": pass_.descent_m,
+        "direction": pass_.direction,
+        "run_direction": pass_.run_direction,
+        "start_run_position_m": pass_.start_run_position_m,
+        "end_run_position_m": pass_.end_run_position_m,
+        "point_count": pass_.point_count,
     }
 
 
@@ -879,6 +1252,8 @@ def _classification_csv(report: ClassificationReport) -> str:
         "track_to_run_p95_m",
         "run_to_track_median_m",
         "run_to_track_p95_m",
+        "directions",
+        "pass_count",
     ]
     output = StringIO()
     writer = csv.DictWriter(output, fieldnames=fieldnames)
@@ -904,6 +1279,8 @@ def _classification_csv(report: ClassificationReport) -> str:
                     "track_to_run_p95_m": match.track_to_run_p95_m,
                     "run_to_track_median_m": match.run_to_track_median_m,
                     "run_to_track_p95_m": match.run_to_track_p95_m,
+                    "directions": ";".join(match.directions),
+                    "pass_count": len(match.passes),
                 }
             )
     return output.getvalue()
