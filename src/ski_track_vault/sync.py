@@ -48,56 +48,58 @@ def sync_activities(
     skipped = 0
     without_gps = 0
 
-    for summary in client.iter_activities(before=before, after=after):
-        if not activity_matches_sport(summary, sport_types):
-            continue
-        if limit is not None and matched >= limit:
-            break
-        matched += 1
+    try:
+        for summary in client.iter_activities(before=before, after=after):
+            if not activity_matches_sport(summary, sport_types):
+                continue
+            if limit is not None and matched >= limit:
+                break
+            matched += 1
 
-        activity_id = int(summary["id"])
-        activity_dir = output_dir / "activities" / str(activity_id)
-        metadata_path = activity_dir / "metadata.json"
-        if not force and _is_complete(output_dir, metadata_path):
-            skipped += 1
-            continue
+            activity_id = int(summary["id"])
+            activity_dir = output_dir / "activities" / str(activity_id)
+            metadata_path = activity_dir / "metadata.json"
+            if not force and _is_complete(output_dir, metadata_path):
+                skipped += 1
+                continue
 
-        activity = client.get_activity(activity_id)
-        try:
-            streams = client.get_activity_streams(activity_id)
-        except StravaAPIError as error:
-            if error.status_code != 404:
-                raise
-            streams = {}
+            activity = client.get_activity(activity_id)
+            try:
+                streams = client.get_activity_streams(activity_id)
+            except StravaAPIError as error:
+                if error.status_code != 404:
+                    raise
+                streams = {}
 
-        relative_activity_path = f"activities/{activity_id}/activity.json"
-        relative_streams_path = f"activities/{activity_id}/streams.json"
-        relative_gpx_path = f"activities/{activity_id}/track.gpx"
+            relative_activity_path = f"activities/{activity_id}/activity.json"
+            relative_streams_path = f"activities/{activity_id}/streams.json"
+            relative_gpx_path = f"activities/{activity_id}/track.gpx"
 
-        write_json(activity_dir / "activity.json", activity)
-        write_json(activity_dir / "streams.json", streams)
-        has_gps = write_activity_gpx(
-            activity,
-            streams,
-            activity_dir / "track.gpx",
-        )
-        if has_gps:
-            downloaded += 1
-        else:
-            without_gps += 1
+            write_json(activity_dir / "activity.json", activity)
+            write_json(activity_dir / "streams.json", streams)
+            has_gps = write_activity_gpx(
+                activity,
+                streams,
+                activity_dir / "track.gpx",
+            )
+            if has_gps:
+                downloaded += 1
+            else:
+                without_gps += 1
 
-        description = activity.get("description")
-        metadata = ActivityMetadata.from_activity(
-            activity,
-            source_url=activity_url(activity_id),
-            links=extract_links(description if isinstance(description, str) else None),
-            activity_path=relative_activity_path,
-            streams_path=relative_streams_path,
-            gpx_path=relative_gpx_path if has_gps else None,
-        )
-        write_json(metadata_path, metadata.model_dump(mode="json", exclude_none=True))
-
-    write_catalog(output_dir)
+            description = activity.get("description")
+            metadata = ActivityMetadata.from_activity(
+                activity,
+                source_url=activity_url(activity_id),
+                links=extract_links(description if isinstance(description, str) else None),
+                activity_path=relative_activity_path,
+                streams_path=relative_streams_path,
+                gpx_path=relative_gpx_path if has_gps else None,
+            )
+            write_json(metadata_path, metadata.model_dump(mode="json", exclude_none=True))
+    finally:
+        # Keep the consolidated index useful even when a rate limit stops the run.
+        write_catalog(output_dir)
     return SyncReport(
         matched=matched,
         downloaded=downloaded,
