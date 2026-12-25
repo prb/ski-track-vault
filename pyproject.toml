@@ -1,0 +1,69 @@
+[project]
+name = "ski-track-vault"
+version = "0.1.0"
+description = "Explore Strava backcountry ski tracks and GeoJSON ski run lists"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "geojson>=3.2,<4",
+    "gpxpy>=1.6,<2",
+    "httpx>=0.28,<1",
+    "pydantic>=2.11,<3",
+    "pydantic-settings>=2.9,<3",
+    "pyproj>=3.7,<4",
+    "shapely>=2.1,<3",
+    "typer>=0.16,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "hypothesis>=6.130,<7",
+    "mypy>=1.16,<2",
+    "pytest>=8.3,<10",
+    "pytest-cov>=6,<8",
+    "ruff>=0.12,<1",
+    "types-shapely>=2.1,<3",
+]
+explore = [
+    "geopandas>=1.1,<2",
+    "jupyterlab>=4.4,<5",
+    "matplotlib>=3.10,<4",
+    "pandas>=2.3,<4",
+]
+
+[project.scripts]
+ski-vault = "ski_track_vault.cli:app"
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ski_track_vault"]
+
+[tool.uv]
+exclude-newer = "P3D"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.coverage.run]
+branch = true
+source = ["ski_track_vault"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "RUF", "SIM", "UP"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["geojson.*", "gpxpy.*"]
+ignore_missing_imports = true
