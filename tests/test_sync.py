@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
-from ski_track_vault.client import StravaClient
+import pytest
+
+from ski_track_vault.client import StravaClient, StravaError
 from ski_track_vault.sync import sync_activities
 
 
@@ -142,3 +144,33 @@ def test_sync_limit_stops_before_fetching_extra_activities(tmp_path: Path) -> No
 
     assert report.matched == 1
     assert fake.activity_requests == [1]
+
+
+class FailingSecondActivityClient(FakeStravaClient):
+    """Fail after one complete activity to simulate an interrupted run."""
+
+    def get_activity(self, activity_id: int) -> dict[str, Any]:
+        if activity_id == 2:
+            raise StravaError("simulated interruption")
+        return super().get_activity(activity_id)
+
+
+def test_interrupted_sync_still_writes_catalog_for_completed_activities(
+    tmp_path: Path,
+) -> None:
+    fake = FailingSecondActivityClient(
+        [_summary(1), _summary(2)],
+        {
+            1: _activity(1, "One"),
+            2: _activity(2, "Two"),
+        },
+        {1: _streams(), 2: _streams()},
+    )
+
+    with pytest.raises(StravaError, match="simulated interruption"):
+        sync_activities(cast(StravaClient, fake), tmp_path)
+
+    catalog = [
+        json.loads(line) for line in (tmp_path / "activities.jsonl").read_text().splitlines()
+    ]
+    assert [record["id"] for record in catalog] == [1]
