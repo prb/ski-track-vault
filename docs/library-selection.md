@@ -31,15 +31,13 @@ GPX and GeoJSON conventionally use WGS84 longitude/latitude. PyProj supplies two
 
 No coordinates are reprojected in the initial ingestion output.
 
-## Dataframe exploration: GeoPandas, pyogrio, pandas
+## Dataframe and storage: GeoPandas, pyogrio, pandas, DuckDB, GeoParquet
 
-These are optional dependencies in the `explore` extra:
+GeoPandas, pyogrio, pandas, PyArrow, and DuckDB are core dependencies. They build and query the local storage layer, while authentication and GPX generation can still be used without loading a dataframe.
 
-```bash
-uv sync --extra explore
-```
+GeoPandas is useful for spatial joins, maps, and comparing many tracks in a dataframe. `pyogrio` is the vector I/O backend because it uses GDAL/OGR in bulk and handles the starter files' extra ordinates with a warning. PyArrow writes the Parquet files, including the GeoParquet geometry metadata.
 
-GeoPandas is useful for spatial joins, maps, and comparing many tracks in a dataframe. `pyogrio` is the preferred vector I/O backend because it uses GDAL/OGR in bulk. They are not required for authentication, downloads, GPX generation, or the basic GeoJSON quality report, so keeping them optional keeps the ingestion environment smaller.
+DuckDB provides SQL over those files without a database server. Its spatial extension supports geometry types and spatial predicates, while the GeoParquet files remain readable by GeoPandas and other Arrow-compatible tools. JupyterLab and Matplotlib are the optional `explore` extra for interactive notebooks and plotting.
 
 Fiona is the older GeoPandas I/O option; it is not needed in a new project unless a format or workflow specifically requires it.
 
@@ -49,6 +47,17 @@ The required Strava surface is small: OAuth token requests, paginated activity l
 
 `stravalib` is the main Python alternative. It can be convenient for a larger application, but its model layer is not needed while we are preserving complete raw responses and the response shapes may evolve. A generated Swagger client would add still more surface area and generated-code churn.
 
-## What remains open
+## Storage decision: local DuckDB plus GeoParquet
 
-This selection does not choose a data store. Once downloads and GeoJSON summaries are available, the next comparison can use actual sizes and query needs: plain files plus DuckDB/Parquet, SQLite/SpatiaLite, local Postgres/PostGIS, or a managed cloud database.
+The personal-tool decision is to keep raw Strava exports and source GeoJSON as the immutable inputs, then build:
+
+- `data/derived/activities.parquet` with one row per activity;
+- `data/derived/tracks.parquet` with one 2D LineString per activity;
+- `data/derived/run_lists.parquet` with one row per source feature and its original properties;
+- `data/ski-tracks.duckdb` with `activities`, `tracks`, `run_lists`, and `activity_tracks` views.
+
+The raw GPX and streams retain elevation and sensor data. The derived track geometries are 2D because the immediate spatial queries are intersections and overlap measurements. GeoParquet keeps those geometries compressed and portable, while DuckDB avoids the operational cost of a database server.
+
+For this archive, the track GeoParquet file is about 19 MB versus roughly 273 MiB of GPX. DuckDB's spatial extension successfully queried the run lists and produced a line length within rounding of the PyProj result. That makes the format a practical first store rather than an intermediate science project.
+
+PostGIS remains the likely upgrade if the tool becomes multi-user, needs concurrent edits, or backs a web application. SQLite/SpatiaLite does not offer a compelling advantage for this workload, and a managed cloud database adds cost and network dependence without solving a current problem.
