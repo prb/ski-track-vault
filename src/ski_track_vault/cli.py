@@ -1,5 +1,6 @@
 """Command-line interface for Strava downloads and GeoJSON summaries."""
 
+import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -10,6 +11,14 @@ from rich.console import Console
 from rich.table import Table
 
 from ski_track_vault.auth import authorize, get_access_token
+from ski_track_vault.caltopo import (
+    CALTOPO_ACTIVATION_URL,
+    CalTopoError,
+    activate_with_code,
+    load_credentials,
+    save_credentials,
+    sync_area_maps,
+)
 from ski_track_vault.classification import (
     DEFAULT_BUFFER_FEET,
     METERS_TO_FEET,
@@ -34,10 +43,12 @@ strava_app = typer.Typer(help="Download Strava activity data.", no_args_is_help=
 areas_app = typer.Typer(help="Inspect GeoJSON run lists.", no_args_is_help=True)
 storage_app = typer.Typer(help="Build the local DuckDB store.", no_args_is_help=True)
 tracks_app = typer.Typer(help="Classify tracks against run lists.", no_args_is_help=True)
+caltopo_app = typer.Typer(help="CalTopo authentication and map data.", no_args_is_help=True)
 app.add_typer(strava_app, name="strava")
 app.add_typer(areas_app, name="areas")
 app.add_typer(storage_app, name="storage")
 app.add_typer(tracks_app, name="tracks")
+app.add_typer(caltopo_app, name="caltopo")
 console = Console()
 
 
@@ -566,6 +577,129 @@ def tracks_report_command(
     table.add_row(*total_row)
     console.print(table)
     console.print(f"Report: {output}")
+
+
+@caltopo_app.command("auth")
+def caltopo_auth_command(
+    credentials_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--credentials-path",
+            help="Where to store CalTopo credentials.",
+        ),
+    ] = None,
+    code: Annotated[
+        str | None,
+        typer.Option(
+            "--code",
+            help="Activation code from the browser flow; skips the prompt.",
+        ),
+    ] = None,
+    no_browser: Annotated[
+        bool,
+        typer.Option(
+            "--no-browser",
+            help="Print the activation URL instead of opening it.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Replace an existing credential file."),
+    ] = False,
+) -> None:
+    """Create a personal-account CalTopo API credential."""
+    settings = Settings()
+    destination = credentials_path or settings.caltopo_credentials_path
+    if destination.exists() and not force:
+        console.print(
+            f"CalTopo credentials already exist at {destination}. Use --force to replace them.",
+            style="yellow",
+        )
+        raise typer.Exit(1)
+
+    if code is None:
+        if no_browser:
+            console.print(f"Open this URL in your browser:\n{CALTOPO_ACTIVATION_URL}")
+        else:
+            webbrowser.open(CALTOPO_ACTIVATION_URL)
+            console.print(f"Opened {CALTOPO_ACTIVATION_URL}")
+        console.print(
+            "Sign in, enter a device name, check the box, and click Sync Account. "
+            "In browser developer tools, find the finish-activate request and "
+            "copy its code query parameter."
+        )
+        code = typer.prompt("Activation code", hide_input=True)
+
+    try:
+        credentials = activate_with_code(code)
+        save_credentials(destination, credentials)
+    except (OSError, CalTopoError) as error:
+        console.print(f"CalTopo authentication failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+    console.print(
+        f"CalTopo credentials saved for account {credentials.account_id} to {destination}.",
+        style="green",
+    )
+
+
+@areas_app.command("sync")
+def areas_sync_command(
+    metadata: Annotated[
+        Path | None,
+        typer.Option(
+            "--metadata",
+            help="Markdown file containing CalTopo GeoJSON links.",
+        ),
+    ] = None,
+    areas_dir: Annotated[
+        Path | None,
+        typer.Option("--areas-dir", help="Directory for downloaded GeoJSON files."),
+    ] = None,
+    credentials_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--credentials-path",
+            help="CalTopo credential file; defaults to settings.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Fetch and validate maps without writing GeoJSON files.",
+        ),
+    ] = False,
+) -> None:
+    """Download GeoJSON for the CalTopo maps linked from metadata.md."""
+    settings = Settings()
+    destination = areas_dir or settings.areas_dir
+    metadata_path = metadata or (destination / "metadata.md")
+    try:
+        credentials = (
+            load_credentials(credentials_path)
+            if credentials_path is not None
+            else settings.caltopo_credentials()
+        )
+        result = sync_area_maps(
+            metadata_path,
+            destination,
+            credentials,
+            dry_run=dry_run,
+        )
+    except (OSError, ValueError, CalTopoError) as error:
+        console.print(f"Area sync failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+    action = "Would update" if dry_run else "Updated"
+    console.print(
+        f"{action} {len(result.updated)} map(s); "
+        f"{len(result.unchanged)} unchanged in {result.output_dir}."
+    )
+    for filename in result.updated:
+        console.print(f"  {filename}")
+    if result.updated and not dry_run:
+        console.print("Run 'uv run ski-vault storage build' to refresh derived tables.")
 
 
 def _area_row(summary: AreaSummary) -> tuple[str, str, str, str, str, str, str]:

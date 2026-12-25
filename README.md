@@ -44,6 +44,8 @@ Refresh the local vault and rebuild the reports after new tours or run-list chan
 ```bash
 uv run ski-vault strava auth       # once per machine, or when tokens expire
 uv run ski-vault strava sync       # resumable download of activities and GPX
+uv run ski-vault caltopo auth      # once per machine for private CalTopo maps
+uv run ski-vault areas sync        # refresh GeoJSON from metadata.md links
 uv run ski-vault storage build     # rebuild Parquet tables and DuckDB views
 uv run ski-vault tracks classify --local-date 2025-01-02 --direction
 uv run ski-vault tracks areas
@@ -69,6 +71,35 @@ uv run ski-vault strava sync --after 2024-01-01 --before 2025-01-01
 ```
 
 Downloads are resumable. Existing complete activity directories are skipped unless `--force` is supplied. If Strava returns a rate-limit response, the command stops after saving completed activities; rerun it after the limit window resets.
+
+### CalTopo map sync
+
+`data/areas/metadata.md` maps local GeoJSON filenames to CalTopo maps:
+
+```markdown
+- [`Crystal_Area_Tours.json`](https://caltopo.com/m/EXAMPLE1/SHAREKEY)
+- [`Scott_s_opus__you_will_need_skins.json`](https://caltopo.com/m/EXAMPLE2)
+```
+
+Public maps can be downloaded anonymously. For private maps, run `caltopo auth` once per machine:
+
+```bash
+uv run ski-vault caltopo auth
+```
+
+The browser opens CalTopo's offline activation page. Sign in, enter a device name, check the box, and click **Sync Account**. In browser developer tools, find the `finish-activate` request and copy its `code` query parameter into the prompt. The command stores the resulting account ID, credential ID, and key in `scratch/caltopo/credentials.json` with owner-only permissions. The key is never printed. `CALTOPO_CREDENTIAL_ID`, `CALTOPO_CREDENTIAL_KEY`, and `CALTOPO_ACCOUNT_ID` environment variables can override the file.
+
+This personal-account flow uses CalTopo's offline activation mechanism, which is not a documented public OAuth API and may change. Treat the credential file as a secret.
+
+Refresh the GeoJSON files after editing the links or maps:
+
+```bash
+uv run ski-vault areas sync --dry-run
+uv run ski-vault areas sync
+uv run ski-vault storage build
+```
+
+`areas sync` reads every `.json` link in `metadata.md`, downloads each map's GeoJSON state, and validates it. It fetches all maps before writing anything, so an inaccessible map or invalid response leaves existing files untouched. `--dry-run` reports changes without writing. After a successful sync, run `storage build` to refresh the derived tables.
 
 Build the local database after syncing or changing run lists:
 
@@ -163,7 +194,8 @@ data/
 └── ski-tracks.duckdb
 
 scratch/
-├── strava/tokens.json           # OAuth credentials, owner-only permissions
+├── strava/tokens.json           # Strava OAuth credentials, owner-only permissions
+├── caltopo/credentials.json     # CalTopo API credentials, owner-only permissions
 ├── area_summary.json
 ├── track_classification.json
 ├── track_areas.json
