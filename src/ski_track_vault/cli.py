@@ -10,6 +10,13 @@ from rich.console import Console
 from rich.table import Table
 
 from ski_track_vault.auth import authorize, get_access_token
+from ski_track_vault.classification import (
+    DEFAULT_BUFFER_FEET,
+    classify_area_visits,
+    classify_tracks,
+    write_area_visits_report,
+    write_classification_report,
+)
 from ski_track_vault.client import StravaClient, StravaError, StravaRateLimitError
 from ski_track_vault.geo import AreaSummary, summarize_area_directory
 from ski_track_vault.settings import Settings
@@ -24,9 +31,11 @@ app = typer.Typer(
 strava_app = typer.Typer(help="Download Strava activity data.", no_args_is_help=True)
 areas_app = typer.Typer(help="Inspect GeoJSON run lists.", no_args_is_help=True)
 storage_app = typer.Typer(help="Build the local DuckDB store.", no_args_is_help=True)
+tracks_app = typer.Typer(help="Classify tracks against run lists.", no_args_is_help=True)
 app.add_typer(strava_app, name="strava")
 app.add_typer(areas_app, name="areas")
 app.add_typer(storage_app, name="storage")
+app.add_typer(tracks_app, name="tracks")
 console = Console()
 
 
@@ -173,6 +182,261 @@ def areas_summarize_command(
             f"null geometries={summary.null_geometry_count}",
             markup=False,
         )
+
+
+@tracks_app.command("classify")
+def tracks_classify_command(
+    activity_id: Annotated[
+        int | None,
+        typer.Option("--activity-id", help="Select one Strava activity ID."),
+    ] = None,
+    local_date: Annotated[
+        datetime | None,
+        typer.Option(
+            "--local-date",
+            formats=["%Y-%m-%d"],
+            help="Select activities by Strava local date (YYYY-MM-DD).",
+        ),
+    ] = None,
+    title: Annotated[
+        str | None,
+        typer.Option(
+            "--title",
+            help="Select activities by exact, case-insensitive title.",
+        ),
+    ] = None,
+    all_tracks: Annotated[
+        bool,
+        typer.Option("--all", help="Classify every stored track."),
+    ] = False,
+    buffer_feet: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-feet",
+            min=0.0,
+            help="Match tolerance in feet. Defaults to 200 ft (60.96 m).",
+        ),
+    ] = None,
+    buffer_meters: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-meters",
+            min=0.0,
+            help="Match tolerance in meters; overrides --buffer-feet.",
+        ),
+    ] = None,
+    min_run_coverage: Annotated[
+        float,
+        typer.Option(
+            "--min-run-coverage",
+            min=0.0,
+            max=1.0,
+            help="Only report runs covered at least this fraction (0-1).",
+        ),
+    ] = 0.0,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=1, help="Maximum rows to print per track."),
+    ] = 25,
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="JSON or CSV report path."),
+    ] = Path("scratch/track_classification.json"),
+    derived_dir: Annotated[
+        Path | None,
+        typer.Option("--derived-dir", help="Directory containing derived Parquet tables."),
+    ] = None,
+    areas_dir: Annotated[
+        Path | None,
+        typer.Option("--areas-dir", help="Directory containing source GeoJSON run lists."),
+    ] = None,
+) -> None:
+    """Classify a track against runs and tours in the local run lists."""
+    if buffer_feet is not None and buffer_meters is not None:
+        console.print("Use only one of --buffer-feet and --buffer-meters.", style="red")
+        raise typer.Exit(1)
+    if buffer_feet is None and buffer_meters is None:
+        buffer_feet = DEFAULT_BUFFER_FEET
+
+    settings = Settings()
+    try:
+        report = classify_tracks(
+            derived_dir or settings.derived_dir,
+            areas_dir or settings.areas_dir,
+            activity_id=activity_id,
+            local_date=local_date.date() if local_date is not None else None,
+            title=title,
+            all_tracks=all_tracks,
+            buffer_feet=buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET,
+            buffer_meters=buffer_meters,
+            min_run_coverage=min_run_coverage,
+        )
+        write_classification_report(report, output)
+    except (OSError, ValueError) as error:
+        console.print(f"Track classification failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+    console.print(
+        f"Classified {len(report.tracks)} track(s) with a "
+        f"{report.buffer_feet:g} ft / {report.buffer_m:g} m buffer."
+    )
+    for track in report.tracks:
+        local_date_text = track.local_date.isoformat() if track.local_date else "unknown date"
+        console.print(
+            f"{track.track_title} ({track.activity_id}), {local_date_text}: "
+            f"{len(track.matches)} matching run(s)."
+        )
+        table = Table(title=f"{track.track_title} ({track.activity_id})")
+        table.add_column("Run")
+        table.add_column("Folder / area")
+        table.add_column("Source")
+        table.add_column("Run coverage", justify="right")
+        table.add_column("Track coverage", justify="right")
+        table.add_column("Median m", justify="right")
+        table.add_column("P95 m", justify="right")
+        for match in track.matches[:limit]:
+            run_title = match.run_title or f"(untitled feature {match.feature_index})"
+            folder = match.folder or "(no folder)"
+            table.add_row(
+                run_title,
+                f"{folder} / {match.area}",
+                f"{match.source_file}#{match.feature_index}",
+                f"{match.run_coverage:.1%}",
+                f"{match.track_coverage:.1%}",
+                f"{match.track_to_run_median_m:.1f}",
+                f"{match.track_to_run_p95_m:.1f}",
+            )
+        if not track.matches:
+            table.add_row("No matching runs", "", "", "", "", "", "")
+        console.print(table)
+        if len(track.matches) > limit:
+            console.print(f"Showing {limit} of {len(track.matches)} matches; see {output}.")
+    console.print(f"Report: {output}")
+
+
+@tracks_app.command("areas")
+def tracks_areas_command(
+    activity_id: Annotated[
+        int | None,
+        typer.Option("--activity-id", help="Only include this Strava activity ID."),
+    ] = None,
+    local_date: Annotated[
+        datetime | None,
+        typer.Option(
+            "--local-date",
+            formats=["%Y-%m-%d"],
+            help="Only include activities on this Strava local date.",
+        ),
+    ] = None,
+    title: Annotated[
+        str | None,
+        typer.Option(
+            "--title",
+            help="Only include activities with this exact, case-insensitive title.",
+        ),
+    ] = None,
+    buffer_feet: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-feet",
+            min=0.0,
+            help="Match tolerance in feet. Defaults to 200 ft (60.96 m).",
+        ),
+    ] = None,
+    buffer_meters: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-meters",
+            min=0.0,
+            help="Match tolerance in meters; overrides --buffer-feet.",
+        ),
+    ] = None,
+    min_run_coverage: Annotated[
+        float,
+        typer.Option(
+            "--min-run-coverage",
+            min=0.0,
+            max=1.0,
+            help="Count a visit only when at least one run is covered this much.",
+        ),
+    ] = 0.0,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=1, help="Maximum area rows to print."),
+    ] = 50,
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="JSON or CSV area-visit report path."),
+    ] = Path("scratch/track_areas.json"),
+    derived_dir: Annotated[
+        Path | None,
+        typer.Option("--derived-dir", help="Directory containing derived Parquet tables."),
+    ] = None,
+    areas_dir: Annotated[
+        Path | None,
+        typer.Option("--areas-dir", help="Directory containing source GeoJSON run lists."),
+    ] = None,
+) -> None:
+    """Total the areas visited by tracks, using GeoJSON folder names.
+
+    Every stored track is included unless a selector is supplied. A track
+    counts once per area, no matter how many runs it matches there.
+    """
+    if buffer_feet is not None and buffer_meters is not None:
+        console.print("Use only one of --buffer-feet and --buffer-meters.", style="red")
+        raise typer.Exit(1)
+    if buffer_feet is None and buffer_meters is None:
+        buffer_feet = DEFAULT_BUFFER_FEET
+
+    settings = Settings()
+    try:
+        report = classify_area_visits(
+            derived_dir or settings.derived_dir,
+            areas_dir or settings.areas_dir,
+            activity_id=activity_id,
+            local_date=local_date.date() if local_date is not None else None,
+            title=title,
+            buffer_feet=buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET,
+            buffer_meters=buffer_meters,
+            min_run_coverage=min_run_coverage,
+        )
+        write_area_visits_report(report, output)
+    except (OSError, ValueError) as error:
+        console.print(f"Area summary failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+    console.print(
+        f"{report.total_areas} area(s), {report.total_visits} area visit(s), "
+        f"from {report.tracks_with_matches} of {report.track_count} tracks "
+        f"with a {report.buffer_feet:g} ft / {report.buffer_m:g} m buffer."
+    )
+    if report.skipped_track_count:
+        console.print(
+            f"Skipped {report.skipped_track_count} track(s) without line geometry.",
+            style="yellow",
+        )
+    table = Table(title="Areas visited")
+    table.add_column("Area")
+    table.add_column("Visits", justify="right")
+    table.add_column("Runs", justify="right")
+    table.add_column("Source files")
+    table.add_column("First visit")
+    table.add_column("Last visit")
+    for summary in report.areas[:limit]:
+        table.add_row(
+            summary.area,
+            str(summary.visit_count),
+            str(summary.run_count),
+            "\n".join(summary.source_files),
+            summary.first_local_date.isoformat() if summary.first_local_date else "-",
+            summary.last_local_date.isoformat() if summary.last_local_date else "-",
+        )
+    if not report.areas:
+        table.add_row("No matching areas", "", "", "", "", "")
+    console.print(table)
+    if len(report.areas) > limit:
+        console.print(f"Showing {limit} of {len(report.areas)} areas; see {output}.")
+    console.print(f"Report: {output}")
 
 
 def _area_row(summary: AreaSummary) -> tuple[str, str, str, str, str, str, str]:

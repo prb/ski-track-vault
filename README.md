@@ -64,6 +64,37 @@ uv run ski-vault storage info
 
 `storage build` writes GeoParquet tables and creates a DuckDB database. It also installs or loads DuckDB's spatial extension; use `--no-spatial` when working offline.
 
+Classify a stored track against the runs and tours in the GeoJSON run lists:
+
+```bash
+uv run ski-vault tracks classify --local-date 2025-01-02
+uv run ski-vault tracks classify --activity-id 123456789 --output scratch/track_classification.csv
+uv run ski-vault tracks classify --title "Tour title" --buffer-meters 61
+```
+
+`--local-date` uses Strava's `start_date_local`, not the UTC start date. `--title` is an exact case-insensitive match; duplicate titles on different dates are all selected unless `--local-date` or `--activity-id` narrows the selection. With no selector, the command requires `--all`.
+
+Classification projects tracks and run lists to EPSG:32610 and uses an STRtree bounding-box prefilter before exact geometry operations. Only line-shaped run-list features are classified; markers, folders, and polygons are skipped. The default match buffer is 200 feet (60.96 m, approximately 61 m). Use `--buffer-feet` or `--buffer-meters` to change it.
+
+For each run the report contains:
+
+- `run_coverage`: run length inside the track buffer divided by total run length.
+- `track_coverage`: track length inside the run buffer divided by total track length.
+- `track_to_run_*` and `run_to_track_*`: median and 95th-percentile nearest distances in meters. Each geometry is sampled every 25 m; the percentile uses linear interpolation.
+- `source_file`, `feature_index`, `run_title`, `area` (the source filename), and `folder` (resolved from the GeoJSON `folderId`).
+
+The default JSON report goes to `scratch/track_classification.json`. Use a `.csv` output suffix for a flat CSV with the same match fields. The table prints the highest-coverage runs first; `--min-run-coverage` filters small matches and `--limit` controls only the displayed row count.
+
+Summarize every area visited by the stored tracks, using the GeoJSON folder names:
+
+```bash
+uv run ski-vault tracks areas
+uv run ski-vault tracks areas --output scratch/track_areas.csv
+uv run ski-vault tracks areas --local-date 2025-01-02
+```
+
+`tracks areas` includes every track by default; `--activity-id`, `--local-date`, and `--title` narrow the set. Each track counts once per area, regardless of how many runs it matches there. Areas use the GeoJSON folder title resolved through `folderId`; run-list files without folders fall back to their source filename. The report includes total distinct areas, visits per area, unique matched runs, source files, first/last visit dates, and the individual activities behind each count. `--min-run-coverage`, `--buffer-feet`, and `--buffer-meters` use the same definitions as `tracks classify`.
+
 Summarize the local GeoJSON run lists and check their geometries:
 
 ```bash
