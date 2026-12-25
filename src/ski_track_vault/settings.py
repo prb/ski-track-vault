@@ -5,6 +5,8 @@ from pathlib import Path
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from ski_track_vault.caltopo import CalTopoCredentials, load_credentials
+
 
 class Settings(BaseSettings):
     """Settings loaded from environment variables or a local .env file."""
@@ -23,6 +25,10 @@ class Settings(BaseSettings):
     areas_dir: Path = Path("data/areas")
     derived_dir: Path = Path("data/derived")
     database_path: Path = Path("data/ski-tracks.duckdb")
+    caltopo_account_id: str | None = None
+    caltopo_credential_id: str | None = None
+    caltopo_credential_key: SecretStr | None = None
+    caltopo_credentials_path: Path = Path("scratch/caltopo/credentials.json")
 
     def require_client_credentials(self) -> tuple[str, str]:
         """Return the client ID and secret, or explain which setting is missing."""
@@ -33,3 +39,18 @@ class Settings(BaseSettings):
                 "https://www.strava.com/settings/api."
             )
         return self.strava_client_id, self.strava_client_secret.get_secret_value()
+
+    def caltopo_credentials(self) -> CalTopoCredentials | None:
+        """Load CalTopo credentials from the environment or credential file."""
+        if self.caltopo_credential_id is not None or self.caltopo_credential_key is not None:
+            if self.caltopo_credential_id is None or self.caltopo_credential_key is None:
+                raise ValueError(
+                    "Set both CALTOPO_CREDENTIAL_ID and CALTOPO_CREDENTIAL_KEY, "
+                    "or neither to use the credential file."
+                )
+            return CalTopoCredentials(
+                account_id=self.caltopo_account_id or "",
+                credential_id=self.caltopo_credential_id,
+                key=self.caltopo_credential_key.get_secret_value(),
+            )
+        return load_credentials(self.caltopo_credentials_path)
