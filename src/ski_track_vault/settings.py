@@ -19,7 +19,10 @@ class Settings(BaseSettings):
     strava_client_secret: SecretStr | None = None
     strava_redirect_uri: str = "http://127.0.0.1:8765/callback"
     strava_token_path: Path = Path("scratch/strava/tokens.json")
-    strava_output_dir: Path = Path("scratch/strava")
+    strava_output_dir: Path = Path("data/strava-raw")
+    areas_dir: Path = Path("data/areas")
+    derived_dir: Path = Path("data/derived")
+    database_path: Path = Path("data/ski-tracks.duckdb")
 
     def require_client_credentials(self) -> tuple[str, str]:
         """Return the client ID and secret, or explain which setting is missing."""

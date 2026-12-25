@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
+import duckdb
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -12,6 +13,7 @@ from ski_track_vault.auth import authorize, get_access_token
 from ski_track_vault.client import StravaClient, StravaError, StravaRateLimitError
 from ski_track_vault.geo import AreaSummary, summarize_area_directory
 from ski_track_vault.settings import Settings
+from ski_track_vault.storage import build_storage
 from ski_track_vault.sync import sync_activities
 
 app = typer.Typer(
@@ -21,8 +23,10 @@ app = typer.Typer(
 )
 strava_app = typer.Typer(help="Download Strava activity data.", no_args_is_help=True)
 areas_app = typer.Typer(help="Inspect GeoJSON run lists.", no_args_is_help=True)
+storage_app = typer.Typer(help="Build the local DuckDB store.", no_args_is_help=True)
 app.add_typer(strava_app, name="strava")
 app.add_typer(areas_app, name="areas")
+app.add_typer(storage_app, name="storage")
 console = Console()
 
 
@@ -190,6 +194,86 @@ def _epoch(value: datetime | None) -> int | None:
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
     return int(value.timestamp())
+
+
+@storage_app.command("build")
+def storage_build_command(
+    raw_dir: Annotated[
+        Path | None,
+        typer.Option("--raw-dir", help="Immutable Strava archive directory."),
+    ] = None,
+    areas_dir: Annotated[
+        Path | None,
+        typer.Option("--areas-dir", help="Source GeoJSON run-list directory."),
+    ] = None,
+    derived_dir: Annotated[
+        Path | None,
+        typer.Option("--derived-dir", help="Output directory for GeoParquet tables."),
+    ] = None,
+    database: Annotated[
+        Path | None,
+        typer.Option("--database", help="DuckDB database file to create or update."),
+    ] = None,
+    with_spatial: Annotated[
+        bool,
+        typer.Option(
+            "--spatial/--no-spatial",
+            help="Install or load DuckDB's spatial extension.",
+        ),
+    ] = True,
+) -> None:
+    """Build GeoParquet tables and a DuckDB database from local source files."""
+    settings = Settings()
+    try:
+        result = build_storage(
+            raw_dir or settings.strava_output_dir,
+            areas_dir or settings.areas_dir,
+            derived_dir or settings.derived_dir,
+            database or settings.database_path,
+            with_spatial=with_spatial,
+        )
+    except (OSError, ValueError, duckdb.Error) as error:
+        console.print(f"Storage build failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+    console.print(
+        f"Built {result.activity_count} activities, {result.track_count} tracks, "
+        f"and {result.run_list_feature_count} run-list features."
+    )
+    console.print(f"GeoParquet: {result.derived_dir}")
+    console.print(f"DuckDB: {result.database_path}")
+
+
+@storage_app.command("info")
+def storage_info_command(
+    database: Annotated[
+        Path | None,
+        typer.Option("--database", help="DuckDB database to inspect."),
+    ] = None,
+) -> None:
+    """Show row counts for the local DuckDB views."""
+    settings = Settings()
+    database_path = database or settings.database_path
+    if not database_path.is_file():
+        console.print(f"DuckDB database does not exist: {database_path}", style="red")
+        raise typer.Exit(1)
+
+    connection = duckdb.connect(str(database_path), read_only=True)
+    try:
+        table = Table(title=str(database_path))
+        table.add_column("View")
+        table.add_column("Rows", justify="right")
+        for view_name in ("activities", "tracks", "run_lists", "activity_tracks"):
+            count = connection.execute(f"SELECT COUNT(*) FROM {view_name}").fetchone()
+            if count is None:
+                raise ValueError(f"Could not count rows in {view_name}")
+            table.add_row(view_name, str(count[0]))
+    except (duckdb.Error, ValueError) as error:
+        console.print(f"Could not inspect storage: {error}", style="red")
+        raise typer.Exit(1) from error
+    finally:
+        connection.close()
+    console.print(table)
 
 
 if __name__ == "__main__":
