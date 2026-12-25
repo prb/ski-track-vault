@@ -1,7 +1,7 @@
 """Tests for track-to-run coverage classification."""
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import geopandas as gpd
@@ -17,10 +17,13 @@ from ski_track_vault.classification import (
     RunCandidate,
     RunMatch,
     TrackClassification,
+    TrackPoint,
     TrackRecord,
     _classify_track,
     _coverage_fraction,
+    _pass_directions,
     _percentile,
+    _track_passes,
     area_visits_report_dict,
     classification_report_dict,
     classify_area_visits,
@@ -34,6 +37,7 @@ from ski_track_vault.classification import (
 )
 from ski_track_vault.cli import app
 from ski_track_vault.storage import build_run_lists_table
+from ski_track_vault.tracks import write_activity_gpx
 
 
 def _track(geometry: LineString, *, activity_id: int = 1) -> TrackRecord:
@@ -216,6 +220,9 @@ def _write_activity_tables(derived_dir: Path) -> None:
     )
     for column in ("start_date", "start_date_local"):
         activities[column] = pd.to_datetime(activities[column], utc=True)
+    activities["gpx_path"] = [
+        f"activities/{activity_id}/track.gpx" for activity_id in activities["id"]
+    ]
     activities.to_parquet(derived_dir / "activities.parquet", index=False)
 
     tracks = gpd.GeoDataFrame(
@@ -614,3 +621,161 @@ def test_cli_areas_summarizes_all_tracks_by_folder(tmp_path: Path) -> None:
     assert payload["areas"][0]["folder"] == "Lake Basin"
     assert payload["areas"][0]["visit_count"] == 1
     assert payload["areas"][0]["activities"][0]["activity_id"] == 1
+
+
+def test_track_passes_split_ascent_and_descent() -> None:
+    run = LineString([(0, 0), (1000, 0)])
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    points = [
+        TrackPoint(
+            x=index * 25.0,
+            y=0.0,
+            elevation_m=1000.0 + index * 5.0,
+            time=start + timedelta(seconds=index * 10),
+        )
+        for index in range(21)
+    ]
+    points.extend(
+        TrackPoint(
+            x=500.0 - step * 25.0,
+            y=0.0,
+            elevation_m=1100.0 - step * 5.0,
+            time=start + timedelta(seconds=(20 + step) * 10),
+        )
+        for step in range(1, 21)
+    )
+
+    passes = _track_passes(points, run, 60.96)
+
+    assert [pass_.direction for pass_ in passes] == ["ascending", "descending"]
+    assert passes[0].run_direction == "with_run"
+    assert passes[1].run_direction == "against_run"
+    assert passes[0].elevation_change_m is not None
+    assert passes[0].elevation_change_m > 0
+    assert passes[1].elevation_change_m is not None
+    assert passes[1].elevation_change_m < 0
+    assert _pass_directions(passes) == ("ascending", "descending")
+
+
+def _write_raw_track(
+    raw_dir: Path,
+    activity_id: int,
+    coordinates: list[tuple[float, float]],
+    elevations: list[float],
+    times: list[int],
+) -> None:
+    activity = {
+        "id": activity_id,
+        "name": "Direction test",
+        "sport_type": "BackcountrySki",
+        "start_date": "2026-12-23T16:00:00Z",
+    }
+    streams = {
+        "latlng": {"data": [[latitude, longitude] for latitude, longitude in coordinates]},
+        "altitude": {"data": elevations},
+        "time": {"data": times},
+    }
+    path = raw_dir / "activities" / str(activity_id) / "track.gpx"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    assert write_activity_gpx(activity, streams, path)
+
+
+def test_classify_tracks_direction_reads_raw_gpx(tmp_path: Path) -> None:
+    derived = tmp_path / "derived"
+    areas = tmp_path / "areas"
+    raw = tmp_path / "raw"
+    _write_activity_tables(derived)
+    _write_run_areas(areas)
+    _build_run_lists(areas, derived)
+    _write_raw_track(
+        raw,
+        1,
+        [(47.0, -121.50), (47.0, -121.495), (47.0, -121.49)],
+        [2000.0, 1900.0, 1800.0],
+        [0, 60, 120],
+    )
+
+    report = classify_tracks(
+        derived,
+        areas,
+        activity_id=1,
+        include_direction=True,
+        raw_dir=raw,
+    )
+
+    match = report.tracks[0].matches[0]
+    assert match.directions == ("descending",)
+    assert len(match.passes) == 1
+    pass_ = match.passes[0]
+    assert pass_.direction == "descending"
+    assert pass_.run_direction == "with_run"
+    assert pass_.elevation_change_m == pytest.approx(-200.0)
+    assert pass_.ascent_m == pytest.approx(0.0)
+    assert pass_.descent_m == pytest.approx(200.0)
+    assert pass_.duration_s == pytest.approx(120.0)
+    assert pass_.point_count == 3
+
+    payload = classification_report_dict(report)
+    serialized = payload["tracks"][0]["matches"][0]
+    assert serialized["directions"] == ["descending"]
+    assert serialized["pass_count"] == 1
+    assert serialized["passes"][0]["run_direction"] == "with_run"
+
+
+def test_classify_tracks_direction_requires_raw_dir(tmp_path: Path) -> None:
+    derived = tmp_path / "derived"
+    areas = tmp_path / "areas"
+    _write_activity_tables(derived)
+    _write_run_areas(areas)
+    _build_run_lists(areas, derived)
+
+    with pytest.raises(ValueError, match="requires --raw-dir"):
+        classify_tracks(
+            derived,
+            areas,
+            activity_id=1,
+            include_direction=True,
+        )
+
+
+def test_cli_classify_direction_option_writes_pass_details(tmp_path: Path) -> None:
+    derived = tmp_path / "derived"
+    areas = tmp_path / "areas"
+    raw = tmp_path / "raw"
+    output = tmp_path / "direction.json"
+    _write_activity_tables(derived)
+    _write_run_areas(areas)
+    _build_run_lists(areas, derived)
+    _write_raw_track(
+        raw,
+        1,
+        [(47.0, -121.50), (47.0, -121.495), (47.0, -121.49)],
+        [2000.0, 1900.0, 1800.0],
+        [0, 60, 120],
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "tracks",
+            "classify",
+            "--activity-id",
+            "1",
+            "--direction",
+            "--raw-dir",
+            str(raw),
+            "--derived-dir",
+            str(derived),
+            "--areas-dir",
+            str(areas),
+            "--output",
+            str(output),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(output.read_text())
+    match = payload["tracks"][0]["matches"][0]
+    assert match["directions"] == ["descending"]
+    assert match["passes"][0]["run_direction"] == "with_run"
+    assert match["passes"][0]["elevation_change_m"] == -200.0

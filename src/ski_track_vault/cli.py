@@ -234,6 +234,13 @@ def tracks_classify_command(
             help="Only report runs covered at least this fraction (0-1).",
         ),
     ] = 0.0,
+    direction: Annotated[
+        bool,
+        typer.Option(
+            "--direction/--no-direction",
+            help="Split matches into ascent/descent passes using raw GPX.",
+        ),
+    ] = False,
     limit: Annotated[
         int,
         typer.Option("--limit", min=1, help="Maximum rows to print per track."),
@@ -249,6 +256,13 @@ def tracks_classify_command(
     areas_dir: Annotated[
         Path | None,
         typer.Option("--areas-dir", help="Directory containing source GeoJSON run lists."),
+    ] = None,
+    raw_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--raw-dir",
+            help="Raw Strava archive for direction analysis (defaults to settings).",
+        ),
     ] = None,
 ) -> None:
     """Classify a track against runs and tours in the local run lists."""
@@ -270,6 +284,8 @@ def tracks_classify_command(
             buffer_feet=buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET,
             buffer_meters=buffer_meters,
             min_run_coverage=min_run_coverage,
+            include_direction=direction,
+            raw_dir=raw_dir or settings.strava_output_dir,
         )
         write_classification_report(report, output)
     except (OSError, ValueError) as error:
@@ -288,6 +304,8 @@ def tracks_classify_command(
         )
         table = Table(title=f"{track.track_title} ({track.activity_id})")
         table.add_column("Run")
+        if direction:
+            table.add_column("Direction")
         table.add_column("Folder / area")
         table.add_column("Source")
         table.add_column("Run coverage", justify="right")
@@ -297,17 +315,22 @@ def tracks_classify_command(
         for match in track.matches[:limit]:
             run_title = match.run_title or f"(untitled feature {match.feature_index})"
             folder = match.folder or "(no folder)"
-            table.add_row(
-                run_title,
-                f"{folder} / {match.area}",
-                f"{match.source_file}#{match.feature_index}",
-                f"{match.run_coverage:.1%}",
-                f"{match.track_coverage:.1%}",
-                f"{match.track_to_run_median_m:.1f}",
-                f"{match.track_to_run_p95_m:.1f}",
+            row = [run_title]
+            if direction:
+                row.append(", ".join(match.directions) or "-")
+            row.extend(
+                [
+                    f"{folder} / {match.area}",
+                    f"{match.source_file}#{match.feature_index}",
+                    f"{match.run_coverage:.1%}",
+                    f"{match.track_coverage:.1%}",
+                    f"{match.track_to_run_median_m:.1f}",
+                    f"{match.track_to_run_p95_m:.1f}",
+                ]
             )
+            table.add_row(*row)
         if not track.matches:
-            table.add_row("No matching runs", "", "", "", "", "", "")
+            table.add_row("No matching runs", *([""] * (len(table.columns) - 1)))
         console.print(table)
         if len(track.matches) > limit:
             console.print(f"Showing {limit} of {len(track.matches)} matches; see {output}.")
