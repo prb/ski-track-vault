@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from typer.testing import CliRunner
 
 from ski_track_vault.classification import (
@@ -21,6 +21,7 @@ from ski_track_vault.classification import (
     TrackRecord,
     _classify_track,
     _coverage_fraction,
+    _elevation_segments,
     _pass_directions,
     _percentile,
     _track_passes,
@@ -250,6 +251,7 @@ def test_select_tracks_uses_local_date_not_utc_date(tmp_path: Path) -> None:
     assert selected[0].local_date == date(2026, 12, 22)
     assert selected[0].start_date == datetime(2026, 12, 23, 2, 0, tzinfo=UTC)
     assert selected[0].geometry.geom_type == "LineString"
+    assert selected[0].gpx_path == "activities/2/track.gpx"
 
 
 def test_select_tracks_title_is_case_insensitive_and_can_return_multiple(
@@ -779,3 +781,37 @@ def test_cli_classify_direction_option_writes_pass_details(tmp_path: Path) -> No
     assert match["directions"] == ["descending"]
     assert match["passes"][0]["run_direction"] == "with_run"
     assert match["passes"][0]["elevation_change_m"] == -200.0
+
+
+def test_classify_all_skips_missing_and_non_line_tracks(tmp_path: Path) -> None:
+    derived = tmp_path / "derived"
+    areas = tmp_path / "areas"
+    _write_activity_tables(derived)
+    _write_run_areas(areas)
+    _build_run_lists(areas, derived)
+    tracks = gpd.GeoDataFrame(
+        {"id": [1, 2]},
+        geometry=[
+            LineString([[-121.50, 47.00], [-121.49, 47.00]]),
+            Point(-121.50, 47.00),
+        ],
+        crs="EPSG:4326",
+    )
+    tracks.to_parquet(derived / "tracks.parquet", index=False)
+
+    report = classify_tracks(derived, areas, all_tracks=True)
+
+    assert [track.activity_id for track in report.tracks] == [1]
+    assert report.skipped_track_count == 1
+    payload = classification_report_dict(report)
+    assert payload["track_count"] == 1
+    assert payload["skipped_track_count"] == 1
+
+
+def test_elevation_segments_tracks_initial_extremes() -> None:
+    elevations = [1000.0] * 20 + [990.0] * 20 + [1010.0] * 20
+
+    segments = _elevation_segments(elevations)
+
+    assert segments[-1][2] == "ascending"
+    assert all(label != "descending" for _, _, label in segments)

@@ -366,7 +366,7 @@ def _optional_float(value: object) -> float | None:
 
 
 def _optional_date(value: object) -> date | None:
-    if value is None:
+    if value is None or value is pd.NaT:
         return None
     if isinstance(value, datetime):
         return value.date()
