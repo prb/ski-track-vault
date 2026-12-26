@@ -711,6 +711,166 @@ def areas_sync_command(
         console.print("Run 'uv run ski-vault storage build' to refresh derived tables.")
 
 
+@tracks_app.command("visualize")
+def tracks_visualize_command(
+    area: Annotated[
+        str,
+        typer.Option("--area", help="Broad area to map, such as Crystal or Snoqualmie."),
+    ],
+    year: Annotated[
+        int | None,
+        typer.Option(
+            "--year",
+            min=1900,
+            max=2100,
+            help="Only include outings from this local calendar year.",
+        ),
+    ] = None,
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="PNG, PDF, or SVG map path."),
+    ] = Path("scratch/track_map.png"),
+    density: Annotated[
+        bool,
+        typer.Option(
+            "--density/--no-density",
+            help="Overlay a Datashader density surface.",
+        ),
+    ] = True,
+    basemap: Annotated[
+        bool,
+        typer.Option(
+            "--basemap/--no-basemap",
+            help="Fetch an OpenTopoMap basemap (disable for offline rendering).",
+        ),
+    ] = True,
+    width: Annotated[
+        float,
+        typer.Option("--width-inches", min=1.0, help="Figure width in inches."),
+    ] = 12.0,
+    height: Annotated[
+        float,
+        typer.Option("--height-inches", min=1.0, help="Figure height in inches."),
+    ] = 9.0,
+    dpi: Annotated[
+        int,
+        typer.Option("--dpi", min=50, help="Raster resolution for PNG and PDF output."),
+    ] = 200,
+    density_width: Annotated[
+        int,
+        typer.Option(
+            "--density-width",
+            min=64,
+            help="Density raster width in pixels.",
+        ),
+    ] = 1200,
+    density_opacity: Annotated[
+        float,
+        typer.Option(
+            "--density-opacity",
+            min=0.0,
+            max=1.0,
+            help="Opacity of the density layer.",
+        ),
+    ] = 0.8,
+    track_alpha: Annotated[
+        float,
+        typer.Option(
+            "--track-alpha",
+            min=0.0,
+            max=1.0,
+            help="Opacity of the track lines.",
+        ),
+    ] = 0.3,
+    buffer_feet: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-feet",
+            min=0.0,
+            help="Match tolerance in feet. Defaults to 200 ft (60.96 m).",
+        ),
+    ] = None,
+    buffer_meters: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-meters",
+            min=0.0,
+            help="Match tolerance in meters; overrides --buffer-feet.",
+        ),
+    ] = None,
+    min_run_coverage: Annotated[
+        float,
+        typer.Option(
+            "--min-run-coverage",
+            min=0.0,
+            max=1.0,
+            help="Assign an area only when at least one run is covered this much.",
+        ),
+    ] = 0.0,
+    derived_dir: Annotated[
+        Path | None,
+        typer.Option("--derived-dir", help="Directory containing derived Parquet tables."),
+    ] = None,
+    areas_dir: Annotated[
+        Path | None,
+        typer.Option("--areas-dir", help="Directory containing source GeoJSON run lists."),
+    ] = None,
+) -> None:
+    """Render an area's outings as a static map with optional density shading."""
+    try:
+        from ski_track_vault.visualize import load_area_tracks, render_track_map
+    except ImportError as error:
+        console.print(
+            "Visualization dependencies are missing. Run 'uv sync --extra viz'.",
+            style="red",
+        )
+        raise typer.Exit(1) from error
+
+    if buffer_feet is not None and buffer_meters is not None:
+        console.print("Use only one of --buffer-feet and --buffer-meters.", style="red")
+        raise typer.Exit(1)
+    if buffer_feet is None and buffer_meters is None:
+        buffer_feet = DEFAULT_BUFFER_FEET
+
+    settings = Settings()
+    try:
+        tracks = load_area_tracks(
+            derived_dir or settings.derived_dir,
+            areas_dir or settings.areas_dir,
+            area,
+            year=year,
+            buffer_feet=buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET,
+            buffer_meters=buffer_meters,
+            min_run_coverage=min_run_coverage,
+        )
+        title = f"{area} outings"
+        if year is not None:
+            title = f"{title} · {year}"
+        title = f"{title} · {len(tracks)} outings"
+        result = render_track_map(
+            tracks,
+            output,
+            title=title,
+            density=density,
+            basemap=basemap,
+            width_inches=width,
+            height_inches=height,
+            dpi=dpi,
+            density_width=density_width,
+            density_opacity=density_opacity,
+            track_alpha=track_alpha,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        console.print(f"Map rendering failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+    console.print(
+        f"Rendered {result.track_count} outings to {result.output_path} "
+        f"(density={'on' if result.density else 'off'}, "
+        f"basemap={'on' if result.basemap else 'off'})."
+    )
+
+
 def _area_row(summary: AreaSummary) -> tuple[str, str, str, str, str, str, str]:
     geometry_types = ", ".join(f"{name}: {count}" for name, count in summary.geometry_types.items())
     return (
