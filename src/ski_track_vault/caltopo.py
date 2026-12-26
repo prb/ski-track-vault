@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -108,11 +108,7 @@ def activate_with_code(
     """Exchange a browser activation code for reusable credentials."""
     if not code.strip():
         raise CalTopoError("An activation code is required")
-    code = code.strip()
-    if "code=" in code:
-        match = re.search(r"[?&]code=([^&\s]+)", code)
-        if match is not None:
-            code = match.group(1)
+    code = _extract_activation_code(code)
     owned_client = client is None
     http = client or httpx.Client(timeout=30.0)
     try:
@@ -137,6 +133,20 @@ def activate_with_code(
         credential_id=credential_id,
         key=key,
     )
+
+
+def _extract_activation_code(value: str) -> str:
+    value = value.strip()
+    if "code=" not in value:
+        return value
+    if "://" in value or value.startswith("finish-activate?"):
+        query = urlsplit(value).query
+    elif value.startswith("?"):
+        query = value[1:]
+    else:
+        query = value
+    code = parse_qs(query, keep_blank_values=True).get("code", [None])[0]
+    return code if code is not None else value
 
 
 def save_credentials(path: Path, credentials: CalTopoCredentials) -> None:

@@ -161,17 +161,18 @@ def sync_command(
 @areas_app.command("summarize")
 def areas_summarize_command(
     input_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option("--input-dir", help="Directory containing GeoJSON files."),
-    ] = Path("data/areas"),
+    ] = None,
     output: Annotated[
         Path,
         typer.Option("--output", help="Path for the combined JSON report."),
     ] = Path("scratch/area_summary.json"),
 ) -> None:
     """Validate and summarize GeoJSON run lists without modifying them."""
+    settings = Settings()
     try:
-        summaries = summarize_area_directory(input_dir, output)
+        summaries = summarize_area_directory(input_dir or settings.areas_dir, output)
     except (OSError, ValueError) as error:
         console.print(f"Area summary failed: {error}", style="red")
         raise typer.Exit(1) from error
@@ -309,6 +310,11 @@ def tracks_classify_command(
         f"Classified {len(report.tracks)} track(s) with a "
         f"{report.buffer_feet:g} ft / {report.buffer_m:g} m buffer."
     )
+    if report.skipped_track_count:
+        console.print(
+            f"Skipped {report.skipped_track_count} track(s) without line geometry.",
+            style="yellow",
+        )
     for track in report.tracks:
         local_date_text = track.local_date.isoformat() if track.local_date else "unknown date"
         console.print(
@@ -676,11 +682,14 @@ def areas_sync_command(
     destination = areas_dir or settings.areas_dir
     metadata_path = metadata or (destination / "metadata.md")
     try:
-        credentials = (
-            load_credentials(credentials_path)
-            if credentials_path is not None
-            else settings.caltopo_credentials()
-        )
+        if credentials_path is not None:
+            if not credentials_path.is_file():
+                raise FileNotFoundError(
+                    f"CalTopo credential file does not exist: {credentials_path}"
+                )
+            credentials = load_credentials(credentials_path)
+        else:
+            credentials = settings.caltopo_credentials()
         result = sync_area_maps(
             metadata_path,
             destination,

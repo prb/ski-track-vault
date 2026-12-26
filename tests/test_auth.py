@@ -112,3 +112,29 @@ def test_expired_access_token_is_refreshed_and_rotation_is_saved(tmp_path: Path)
     assert access_token == "new-access"
     saved = load_tokens(path)
     assert saved.refresh_token == "new-refresh"
+
+
+def test_oauth_callback_accepts_root_path_and_empty_query() -> None:
+    import http.client
+    import threading
+
+    from ski_track_vault.auth import _CallbackHTTPServer, _OAuthCallbackHandler
+
+    server = _CallbackHTTPServer(("127.0.0.1", 0), _OAuthCallbackHandler)
+    server.expected_path = "/"
+    server.result = None
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request)
+    thread.start()
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    connection.request("GET", "/")
+    response = connection.getresponse()
+    response.read()
+    connection.close()
+    thread.join(timeout=2)
+    server.server_close()
+
+    assert response.status == 200
+    assert server.result == {}
+    assert not thread.is_alive()
