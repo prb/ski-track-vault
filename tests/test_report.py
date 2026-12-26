@@ -58,6 +58,13 @@ def _write_outings(derived_dir: Path) -> None:
                 "start_date_local": "2026-01-01T08:00:00Z",
                 "total_elevation_gain_m": 200.0,
             },
+            {
+                "id": 6,
+                "name": "Missing Local Date",
+                "start_date": None,
+                "start_date_local": None,
+                "total_elevation_gain_m": 999.0,
+            },
         ]
     )
     for column in ("start_date", "start_date_local"):

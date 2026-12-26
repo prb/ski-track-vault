@@ -147,6 +147,7 @@ class ClassificationReport:
     buffer_m: float
     min_run_coverage: float
     tracks: tuple[TrackClassification, ...]
+    skipped_track_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -259,10 +260,11 @@ def select_tracks(
     if missing_activity_columns:
         missing = ", ".join(sorted(missing_activity_columns))
         raise ValueError(f"{activities_path} is missing columns: {missing}")
-    activities = activities[["id", "name", "start_date", "start_date_local"]]
     has_gpx_path = "gpx_path" in activities.columns
+    activity_columns = ["id", "name", "start_date", "start_date_local"]
     if has_gpx_path:
-        activities = activities[["id", "name", "start_date", "start_date_local", "gpx_path"]]
+        activity_columns.append("gpx_path")
+    activities = activities[activity_columns]
     tracks = gpd.read_parquet(tracks_path)
     if tracks.crs is None:
         raise ValueError(f"{tracks_path} has no coordinate reference system")
@@ -407,17 +409,29 @@ def classify_tracks(
         local_date=local_date,
         title=title,
         all_tracks=all_tracks,
+        allow_missing_tracks=all_tracks,
     )
     candidates = load_run_candidates(derived_dir, areas_dir)
-    classifications = tuple(
-        _classify_track(track, candidates, buffer_m, min_run_coverage) for track in tracks
-    )
+    tree = STRtree([candidate.geometry for candidate in candidates]) if candidates else None
+    classifications: list[TrackClassification] = []
+    processed_tracks: list[TrackRecord] = []
+    skipped_track_count = 0
+    for track in tracks:
+        if all_tracks and (
+            track.geometry.is_empty or track.geometry.geom_type not in LINE_GEOMETRY_TYPES
+        ):
+            skipped_track_count += 1
+            continue
+        processed_tracks.append(track)
+        classifications.append(
+            _classify_track(track, candidates, buffer_m, min_run_coverage, tree=tree)
+        )
     if include_direction:
         assert raw_dir is not None
         candidates_by_id = {
             (candidate.source_file, candidate.feature_index): candidate for candidate in candidates
         }
-        classifications = tuple(
+        classifications = [
             _add_track_direction(
                 track,
                 classification,
@@ -425,15 +439,20 @@ def classify_tracks(
                 raw_dir,
                 buffer_m,
             )
-            for track, classification in zip(tracks, classifications, strict=True)
-        )
+            for track, classification in zip(
+                processed_tracks,
+                classifications,
+                strict=True,
+            )
+        ]
     return ClassificationReport(
         generated_at=datetime.now(UTC),
         crs=TARGET_CRS,
         buffer_feet=buffer_m / FEET_TO_METERS,
         buffer_m=buffer_m,
         min_run_coverage=min_run_coverage,
-        tracks=classifications,
+        tracks=tuple(classifications),
+        skipped_track_count=skipped_track_count,
     )
 
 
@@ -458,6 +477,7 @@ def classification_report_dict(report: ClassificationReport) -> dict[str, Any]:
         "min_run_coverage": report.min_run_coverage,
         "distance_sample_spacing_m": DISTANCE_SAMPLE_SPACING_M,
         "track_count": len(report.tracks),
+        "skipped_track_count": report.skipped_track_count,
         "match_count": sum(len(track.matches) for track in report.tracks),
         "tracks": [
             {
@@ -788,6 +808,8 @@ def _classify_track(
     candidates: Sequence[RunCandidate],
     buffer_m: float,
     min_run_coverage: float,
+    *,
+    tree: STRtree | None = None,
 ) -> TrackClassification:
     geometry = track.geometry
     if geometry.is_empty:
@@ -795,7 +817,18 @@ def _classify_track(
     if geometry.geom_type not in LINE_GEOMETRY_TYPES:
         raise ValueError(f"Track {track.activity_id} is a {geometry.geom_type}, not a line")
 
-    tree = STRtree([candidate.geometry for candidate in candidates])
+    track_length = geometry.length
+    if not candidates:
+        return TrackClassification(
+            activity_id=track.activity_id,
+            track_title=track.name,
+            start_date=track.start_date,
+            local_date=track.local_date,
+            track_length_m=round(track_length, 3),
+            matches=(),
+        )
+    if tree is None:
+        tree = STRtree([candidate.geometry for candidate in candidates])
     min_x, min_y, max_x, max_y = geometry.bounds
     search_box = box(
         min_x - buffer_m,
@@ -805,7 +838,6 @@ def _classify_track(
     )
     candidate_indices = tree.query(search_box)
     track_buffer = geometry.buffer(buffer_m)
-    track_length = geometry.length
     track_points = _sample_points(geometry, DISTANCE_SAMPLE_SPACING_M)
 
     matches: list[RunMatch] = []
@@ -1009,15 +1041,21 @@ def _elevation_segments(
     direction = 0
     segment_start = 0
     extreme = 0
+    min_index = 0
+    max_index = 0
 
     for index in range(1, point_count):
         if direction == 0:
-            if smoothed[index] >= smoothed[extreme] + threshold:
+            if smoothed[index] < smoothed[min_index]:
+                min_index = index
+            if smoothed[index] > smoothed[max_index]:
+                max_index = index
+            if smoothed[index] >= smoothed[min_index] + threshold:
                 direction = 1
-                extreme = index
-            elif smoothed[index] <= smoothed[extreme] - threshold:
+                extreme = max_index
+            elif smoothed[index] <= smoothed[max_index] - threshold:
                 direction = -1
-                extreme = index
+                extreme = min_index
         elif direction == 1:
             if smoothed[index] >= smoothed[extreme]:
                 extreme = index
