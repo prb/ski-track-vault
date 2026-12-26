@@ -344,7 +344,32 @@ def _json_equivalent(path: Path, payload: dict[str, object]) -> bool:
         existing = json.loads(path.read_text(encoding="utf-8"))
     except OSError, json.JSONDecodeError:
         return False
-    return bool(existing == payload)
+    if existing == payload:
+        return True
+    return _feature_collection_equivalent(existing, payload)
+
+
+def _feature_collection_equivalent(left: object, right: object) -> bool:
+    """Compare FeatureCollections without depending on feature order."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    left_features = left.get("features")
+    right_features = right.get("features")
+    if not isinstance(left_features, list) or not isinstance(right_features, list):
+        return False
+    if len(left_features) != len(right_features):
+        return False
+    left_other = {key: value for key, value in left.items() if key != "features"}
+    right_other = {key: value for key, value in right.items() if key != "features"}
+    if left_other != right_other:
+        return False
+    return sorted(_canonical_json(feature) for feature in left_features) == sorted(
+        _canonical_json(feature) for feature in right_features
+    )
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _nested_string(payload: dict[str, object], *keys: str) -> str | None:

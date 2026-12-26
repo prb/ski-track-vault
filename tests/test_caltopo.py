@@ -307,3 +307,71 @@ def test_cli_areas_sync_rejects_missing_explicit_credentials(tmp_path: Path) -> 
 
     assert result.exit_code == 1
     assert "credential file does not exist" in result.output
+
+
+def test_sync_area_maps_ignores_feature_order_and_duplicate_ids(tmp_path: Path) -> None:
+    metadata = tmp_path / "metadata.md"
+    areas = tmp_path / "areas"
+    areas.mkdir()
+    metadata.write_text("- [Crystal_Area_Tours.json](https://caltopo.com/m/PUBLIC1)\n")
+    feature_a = {
+        "type": "Feature",
+        "id": "duplicate-id",
+        "properties": {"title": "First"},
+        "geometry": {"type": "Point", "coordinates": [-121.5, 47.0]},
+    }
+    feature_b = {
+        "type": "Feature",
+        "id": "duplicate-id",
+        "properties": {"title": "Second"},
+        "geometry": {"type": "Point", "coordinates": [-121.49, 47.0]},
+    }
+    state = {"type": "FeatureCollection", "features": [feature_a, feature_b]}
+    local = {"type": "FeatureCollection", "features": [feature_b, feature_a]}
+    destination = areas / "Crystal_Area_Tours.json"
+    destination.write_text(json.dumps(local))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": {"state": state}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    result = sync_area_maps(metadata, areas, None, client=client)
+
+    assert result.updated == ()
+    assert result.unchanged == ("Crystal_Area_Tours.json",)
+    assert json.loads(destination.read_text()) == local
+
+
+def test_sync_area_maps_still_detects_real_feature_changes(tmp_path: Path) -> None:
+    metadata = tmp_path / "metadata.md"
+    areas = tmp_path / "areas"
+    areas.mkdir()
+    metadata.write_text("- [Crystal_Area_Tours.json](https://caltopo.com/m/PUBLIC1)\n")
+    original = {
+        "type": "Feature",
+        "id": "feature-1",
+        "properties": {"title": "Original"},
+        "geometry": {"type": "Point", "coordinates": [-121.5, 47.0]},
+    }
+    changed = {
+        "type": "Feature",
+        "id": "feature-1",
+        "properties": {"title": "Changed"},
+        "geometry": {"type": "Point", "coordinates": [-121.5, 47.0]},
+    }
+    destination = areas / "Crystal_Area_Tours.json"
+    destination.write_text(json.dumps({"type": "FeatureCollection", "features": [original]}))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"result": {"state": {"type": "FeatureCollection", "features": [changed]}}},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    result = sync_area_maps(metadata, areas, None, client=client)
+
+    assert result.updated == ("Crystal_Area_Tours.json",)
+    assert json.loads(destination.read_text())["features"][0]["properties"]["title"] == ("Changed")
