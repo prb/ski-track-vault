@@ -1,5 +1,7 @@
 # Ski Track Vault
 
+![CI](https://github.com/prb/ski-track-vault/actions/workflows/ci.yml/badge.svg)
+
 A local-first Python workspace for exploring Strava backcountry ski outings alongside GeoJSON run lists. Raw exports remain the source of truth; DuckDB and GeoParquet provide a fast, personal query layer.
 
 ## What gets downloaded
@@ -256,6 +258,8 @@ See [docs/library-selection.md](docs/library-selection.md) for the comparison. T
 GeoJSON and GPX coordinates are WGS84 longitude/latitude. Lengths in the area summary use geodesic calculations rather than treating degrees as planar units.
 
 ## Checks
+
+GitHub Actions runs the same checks on every push and pull request to `main` using Python 3.15 and the locked uv environment.
 
 ```bash
 uv run --extra dev pytest
