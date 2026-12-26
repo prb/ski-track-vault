@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from ski_track_vault.geo import summarize_area_directory, summarize_area_file
 
 
@@ -110,3 +112,41 @@ def test_summarize_area_directory_writes_combined_report(tmp_path: Path) -> None
     report = json.loads(output.read_text())
     assert report[0]["source_file"] == "one.json"
     assert report[0]["geojson_error_count"] == 0
+
+
+def test_areas_summarize_uses_settings_areas_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typer.testing import CliRunner
+
+    from ski_track_vault.cli import app
+
+    areas = tmp_path / "custom-areas"
+    areas.mkdir()
+    (areas / "area.json").write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"title": "Point", "class": "Marker"},
+                        "geometry": {"type": "Point", "coordinates": [-121.5, 47.0]},
+                    }
+                ],
+            }
+        )
+    )
+    monkeypatch.setenv("AREAS_DIR", str(areas))
+    output = tmp_path / "summary.json"
+
+    result = CliRunner().invoke(
+        app,
+        ["areas", "summarize", "--output", str(output)],
+    )
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(output.read_text())
+    assert report[0]["source_file"] == "area.json"
+    assert report[0]["feature_count"] == 1

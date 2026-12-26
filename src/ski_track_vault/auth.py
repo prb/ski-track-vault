@@ -9,7 +9,6 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import ClassVar
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -162,20 +161,20 @@ class _CallbackHTTPServer(HTTPServer):
     """HTTP server that carries the path expected from the OAuth redirect."""
 
     expected_path: str
+    result: dict[str, list[str]] | None = None
 
 
 class _OAuthCallbackHandler(BaseHTTPRequestHandler):
     """Capture the OAuth redirect query without rendering untrusted values."""
 
     server: _CallbackHTTPServer
-    result: ClassVar[dict[str, list[str]]] = {}
 
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         if parsed.path != self.server.expected_path:
             self.send_error(404)
             return
-        type(self).result = parse_qs(parsed.query)
+        self.server.result = parse_qs(parsed.query)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -203,21 +202,21 @@ def wait_for_oauth_callback(
     if parsed.port is None:
         raise ValueError("The OAuth redirect URI must include an explicit port")
 
-    _OAuthCallbackHandler.result = {}
     server = _CallbackHTTPServer((parsed.hostname, parsed.port), _OAuthCallbackHandler)
-    server.expected_path = parsed.path
+    server.expected_path = parsed.path or "/"
+    server.result = None
     server.timeout = 1
     deadline = time.monotonic() + timeout_seconds
     try:
-        while not _OAuthCallbackHandler.result and time.monotonic() < deadline:
+        while server.result is None and time.monotonic() < deadline:
             server.handle_request()
     finally:
         server.server_close()
 
-    if not _OAuthCallbackHandler.result:
+    if server.result is None:
         raise TimeoutError("Timed out waiting for the Strava authorization redirect")
 
-    query = _OAuthCallbackHandler.result
+    query = server.result
     if query.get("state", [None])[0] != expected_state:
         raise RuntimeError("Strava OAuth state did not match; restart authorization")
     if "error" in query:
