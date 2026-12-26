@@ -67,6 +67,7 @@ select = ["B", "E", "F", "I", "RUF", "SIM", "UP"]
 [tool.mypy]
 python_version = "3.14"
 strict = true
+files = ["src", "tests"]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
