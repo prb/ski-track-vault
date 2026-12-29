@@ -182,6 +182,15 @@ uv run ski-vault tracks visualize --area Snoqualmie --no-basemap --no-density --
 
 The map uses the same area assignment as `tracks report`. `--year` filters by Strava local calendar year. The default output includes a Datashader density layer over the track lines; use `--no-density` for lines only. `--density-width` controls raster resolution, and `--density-opacity` and `--track-alpha` control the overlay.
 
+To map a single activity with runs, markers, and polygons from the run lists:
+
+```bash
+uv run ski-vault tracks visualize --activity-id 123456789 --overlay-area Crystal --no-density --output scratch/activity.png
+uv run ski-vault tracks visualize --activity-id 123456789 --overlay-file Crystal_Area_Tours.json --labels --output scratch/activity_labeled.pdf
+```
+
+`--overlay-area` includes every run-list file assigned to that broad area; `--overlay-file` selects an exact source filename and can be repeated. The overlay draws lines, polygons, and markers, with `--labels` adding feature titles. Activity maps require at least one overlay option.
+
 A topo basemap is fetched from OpenTopoMap by default, so rendering needs network access and the output carries OpenTopoMap/OpenStreetMap attribution. Use `--no-basemap` for offline rendering. Output can be PNG, PDF, or SVG; `--dpi` controls raster resolution. Keep generated maps in `scratch/`, since they contain private track data.
 
 Summarize the local GeoJSON run lists and check their geometries:

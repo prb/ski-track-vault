@@ -6,12 +6,17 @@ from pathlib import Path
 import geopandas as gpd
 import pandas as pd
 import pytest
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point, Polygon
 from typer.testing import CliRunner
 
 from ski_track_vault.cli import app
 from ski_track_vault.storage import build_run_lists_table
-from ski_track_vault.visualize import load_area_tracks, render_track_map
+from ski_track_vault.visualize import (
+    load_activity_track,
+    load_area_tracks,
+    load_overlay_features,
+    render_track_map,
+)
 
 
 def _write_inputs(tmp_path: Path) -> tuple[Path, Path]:
@@ -180,3 +185,115 @@ def test_cli_visualize_writes_map(tmp_path: Path) -> None:
     assert "Rendered 2 outings" in result.output
     assert output.is_file()
     assert output.stat().st_size > 0
+
+
+def test_load_activity_track_and_overlay_features(tmp_path: Path) -> None:
+    derived, _areas = _write_inputs(tmp_path)
+
+    track = load_activity_track(derived, 1)
+    file_overlay = load_overlay_features(
+        derived,
+        files=["Crystal_Area_Tours.json"],
+    )
+    area_overlay = load_overlay_features(derived, area="Crystal")
+
+    assert track["activity_id"].tolist() == [1]
+    assert track.iloc[0]["track_title"] == "Example Tour"
+    assert len(file_overlay) == 1
+    assert file_overlay.iloc[0]["title"] == "Test Run"
+    assert len(area_overlay) == 1
+
+    with pytest.raises(ValueError, match="not found"):
+        load_overlay_features(derived, files=["missing.json"])
+
+
+def test_render_track_map_with_run_list_overlay(tmp_path: Path) -> None:
+    tracks = gpd.GeoDataFrame(
+        {"activity_id": [1]},
+        geometry=[LineString([(0, 0), (1000, 1000)])],
+        crs="EPSG:3857",
+    )
+    overlay = gpd.GeoDataFrame(
+        {"title": ["Run", "Peak", "Zone"]},
+        geometry=[
+            LineString([(100, 0), (900, 900)]),
+            Point(500, 500),
+            Polygon([(200, 200), (800, 200), (800, 800), (200, 200)]),
+        ],
+        crs="EPSG:3857",
+    )
+    output = tmp_path / "overlay.png"
+
+    result = render_track_map(
+        tracks,
+        output,
+        title="Overlay test",
+        density=False,
+        basemap=False,
+        width_inches=4,
+        height_inches=3,
+        dpi=100,
+        overlay=overlay,
+        overlay_labels=True,
+    )
+
+    assert result.overlay_count == 3
+    assert output.is_file()
+    assert output.stat().st_size > 0
+
+
+def test_cli_visualize_single_activity_with_overlay(tmp_path: Path) -> None:
+    derived, areas = _write_inputs(tmp_path)
+    output = tmp_path / "activity.png"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "tracks",
+            "visualize",
+            "--activity-id",
+            "1",
+            "--overlay-file",
+            "Crystal_Area_Tours.json",
+            "--labels",
+            "--no-basemap",
+            "--density-width",
+            "300",
+            "--derived-dir",
+            str(derived),
+            "--areas-dir",
+            str(areas),
+            "--output",
+            str(output),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Rendered 1 outing" in result.output
+    assert "run-list features" in result.output
+    assert output.is_file()
+    assert output.stat().st_size > 0
+
+
+def test_cli_visualize_activity_requires_overlay(tmp_path: Path) -> None:
+    derived, areas = _write_inputs(tmp_path)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "tracks",
+            "visualize",
+            "--activity-id",
+            "1",
+            "--no-basemap",
+            "--derived-dir",
+            str(derived),
+            "--areas-dir",
+            str(areas),
+            "--output",
+            str(tmp_path / "activity.png"),
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "Choose --overlay-area or --overlay-file" in result.output

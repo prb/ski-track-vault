@@ -4,12 +4,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import geopandas as gpd
+from shapely.geometry import Point
+from shapely.geometry.base import BaseGeometry
 
 from ski_track_vault.classification import (
     DEFAULT_BUFFER_FEET,
     DEFAULT_REGION_BY_SOURCE,
     TARGET_CRS,
     classify_area_visits,
+    region_for_source_file,
     select_tracks,
 )
 
@@ -25,6 +28,7 @@ class MapRender:
     track_count: int
     density: bool
     basemap: bool
+    overlay_count: int = 0
 
 
 def load_area_tracks(
@@ -82,6 +86,82 @@ def load_area_tracks(
     return frame.to_crs(WEB_MERCATOR)
 
 
+def load_activity_track(
+    derived_dir: Path,
+    activity_id: int,
+) -> gpd.GeoDataFrame:
+    """Load one activity track as a one-row GeoDataFrame."""
+    tracks = select_tracks(derived_dir, activity_id=activity_id)
+    if not tracks:
+        raise ValueError(f"No track found for activity {activity_id}")
+    track = tracks[0]
+    frame = gpd.GeoDataFrame(
+        [
+            {
+                "activity_id": track.activity_id,
+                "track_title": track.name,
+                "local_date": track.local_date,
+                "geometry": track.geometry,
+            }
+        ],
+        geometry="geometry",
+        crs=TARGET_CRS,
+    )
+    return frame.to_crs(WEB_MERCATOR)
+
+
+def load_overlay_features(
+    derived_dir: Path,
+    *,
+    area: str | None = None,
+    files: list[str] | None = None,
+) -> gpd.GeoDataFrame:
+    """Load run-list geometries for one or more source files or broad areas."""
+    if area is None and not files:
+        raise ValueError("Select an overlay with --overlay-area or --overlay-file")
+    run_lists_path = derived_dir / "run_lists.parquet"
+    if not run_lists_path.is_file():
+        raise FileNotFoundError(
+            f"Derived run-list table is missing: {run_lists_path}. "
+            "Run 'ski-vault storage build' first."
+        )
+
+    run_lists = gpd.read_parquet(run_lists_path)
+    if run_lists.crs is None:
+        raise ValueError(f"{run_lists_path} has no coordinate reference system")
+    available_files = set(run_lists["source_file"].dropna().astype(str))
+    selected_files = set(files or [])
+    if area is not None:
+        wanted = area.strip().casefold()
+        area_files = {
+            source_file
+            for source_file in available_files
+            if region_for_source_file(
+                source_file,
+                DEFAULT_REGION_BY_SOURCE,
+            ).casefold()
+            == wanted
+        }
+        if not area_files:
+            raise ValueError(f"No run-list files found for area {area!r}")
+        selected_files.update(area_files)
+    missing = selected_files.difference(available_files)
+    if missing:
+        raise ValueError(
+            f"Run-list file(s) not found: {', '.join(sorted(missing))}. "
+            f"Available: {', '.join(sorted(available_files))}"
+        )
+
+    overlay = run_lists.loc[
+        run_lists["source_file"].isin(selected_files)
+        & run_lists.geometry.notna()
+        & ~run_lists.geometry.is_empty
+    ].copy()
+    if overlay.empty:
+        raise ValueError("The selected run-list files have no drawable geometries")
+    return overlay.to_crs(WEB_MERCATOR)
+
+
 def render_track_map(
     tracks: gpd.GeoDataFrame,
     output_path: Path,
@@ -95,6 +175,8 @@ def render_track_map(
     density_width: int = 1200,
     density_opacity: float = 0.8,
     track_alpha: float = 0.3,
+    overlay: gpd.GeoDataFrame | None = None,
+    overlay_labels: bool = False,
 ) -> MapRender:
     """Render tracks and optional density shading to PNG, PDF, or SVG."""
     if tracks.empty:
@@ -151,6 +233,65 @@ def render_track_map(
                     f"Could not load the topo basemap: {error}. "
                     "Use --no-basemap for an offline map."
                 ) from error
+
+        overlay_frame: gpd.GeoDataFrame | None = None
+        if overlay is not None:
+            if overlay.empty:
+                raise ValueError("The overlay has no features")
+            if overlay.crs is None:
+                raise ValueError("Overlay has no coordinate reference system")
+            overlay_frame = overlay.to_crs(WEB_MERCATOR)
+            line_mask = overlay_frame.geom_type.isin(["LineString", "MultiLineString"])
+            polygon_mask = overlay_frame.geom_type.isin(["Polygon", "MultiPolygon"])
+            point_mask = overlay_frame.geom_type.isin(["Point", "MultiPoint"])
+            if line_mask.any():
+                overlay_frame.loc[line_mask].plot(
+                    ax=axis,
+                    color="#2ca02c",
+                    linewidth=0.8,
+                    alpha=0.75,
+                    zorder=1,
+                )
+            if polygon_mask.any():
+                overlay_frame.loc[polygon_mask].plot(
+                    ax=axis,
+                    facecolor="none",
+                    edgecolor="#2ca02c",
+                    linewidth=0.8,
+                    alpha=0.75,
+                    zorder=1,
+                )
+            if point_mask.any():
+                overlay_frame.loc[point_mask].plot(
+                    ax=axis,
+                    color="#2ca02c",
+                    markersize=10,
+                    alpha=0.75,
+                    zorder=1,
+                )
+            if overlay_labels:
+                for row in overlay_frame.itertuples(index=False):
+                    title = getattr(row, "title", None)
+                    geometry = getattr(row, "geometry", None)
+                    if (
+                        not isinstance(title, str)
+                        or not title
+                        or not isinstance(geometry, BaseGeometry)
+                    ):
+                        continue
+                    label_point = (
+                        geometry if isinstance(geometry, Point) else geometry.representative_point()
+                    )
+                    axis.text(
+                        label_point.x,
+                        label_point.y,
+                        title,
+                        fontsize=7,
+                        color="#1b5e20",
+                        ha="center",
+                        va="center",
+                        zorder=5,
+                    )
 
         if density:
             import datashader as ds
@@ -220,4 +361,5 @@ def render_track_map(
         track_count=len(plot_tracks),
         density=density,
         basemap=basemap,
+        overlay_count=len(overlay_frame) if overlay_frame is not None else 0,
     )

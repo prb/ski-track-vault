@@ -714,9 +714,37 @@ def areas_sync_command(
 @tracks_app.command("visualize")
 def tracks_visualize_command(
     area: Annotated[
-        str,
+        str | None,
         typer.Option("--area", help="Broad area to map, such as Crystal or Snoqualmie."),
-    ],
+    ] = None,
+    activity_id: Annotated[
+        int | None,
+        typer.Option(
+            "--activity-id",
+            help="Map one activity instead of all outings in an area.",
+        ),
+    ] = None,
+    overlay_area: Annotated[
+        str | None,
+        typer.Option(
+            "--overlay-area",
+            help="Include run-list elements for a broad area (with --activity-id).",
+        ),
+    ] = None,
+    overlay_file: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--overlay-file",
+            help="Include a run-list source file; repeat for multiple files.",
+        ),
+    ] = None,
+    labels: Annotated[
+        bool,
+        typer.Option(
+            "--labels/--no-labels",
+            help="Label overlaid run-list features with their titles.",
+        ),
+    ] = False,
     year: Annotated[
         int | None,
         typer.Option(
@@ -818,13 +846,52 @@ def tracks_visualize_command(
 ) -> None:
     """Render an area's outings as a static map with optional density shading."""
     try:
-        from ski_track_vault.visualize import load_area_tracks, render_track_map
+        from ski_track_vault.visualize import (
+            load_activity_track,
+            load_area_tracks,
+            load_overlay_features,
+            render_track_map,
+        )
     except ImportError as error:
         console.print(
             "Visualization dependencies are missing. Run 'uv sync --extra viz'.",
             style="red",
         )
         raise typer.Exit(1) from error
+
+    if activity_id is None:
+        if area is None:
+            console.print(
+                "Use --area for all outings or --activity-id for one outing.",
+                style="red",
+            )
+            raise typer.Exit(1)
+        if overlay_area is not None or overlay_file:
+            console.print(
+                "--overlay-area and --overlay-file require --activity-id.",
+                style="red",
+            )
+            raise typer.Exit(1)
+    else:
+        if area is not None:
+            console.print(
+                "--area cannot be combined with --activity-id; use --overlay-area "
+                "to choose the run-list elements.",
+                style="red",
+            )
+            raise typer.Exit(1)
+        if year is not None:
+            console.print(
+                "--year cannot be combined with --activity-id.",
+                style="red",
+            )
+            raise typer.Exit(1)
+        if overlay_area is None and not overlay_file:
+            console.print(
+                "Choose --overlay-area or --overlay-file to include run-list elements.",
+                style="red",
+            )
+            raise typer.Exit(1)
 
     if buffer_feet is not None and buffer_meters is not None:
         console.print("Use only one of --buffer-feet and --buffer-meters.", style="red")
@@ -834,19 +901,37 @@ def tracks_visualize_command(
 
     settings = Settings()
     try:
-        tracks = load_area_tracks(
-            derived_dir or settings.derived_dir,
-            areas_dir or settings.areas_dir,
-            area,
-            year=year,
-            buffer_feet=buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET,
-            buffer_meters=buffer_meters,
-            min_run_coverage=min_run_coverage,
-        )
-        title = f"{area} outings"
-        if year is not None:
-            title = f"{title} · {year}"
-        title = f"{title} · {len(tracks)} outings"
+        overlay = None
+        if activity_id is not None:
+            tracks = load_activity_track(
+                derived_dir or settings.derived_dir,
+                activity_id,
+            )
+            overlay = load_overlay_features(
+                derived_dir or settings.derived_dir,
+                area=overlay_area,
+                files=overlay_file,
+            )
+            track_title = str(tracks.iloc[0]["track_title"])
+            local_date = tracks.iloc[0]["local_date"]
+            title = track_title
+            if local_date is not None:
+                title = f"{title} · {local_date}"
+            title = f"{title} · 1 outing"
+        else:
+            tracks = load_area_tracks(
+                derived_dir or settings.derived_dir,
+                areas_dir or settings.areas_dir,
+                area or "",
+                year=year,
+                buffer_feet=buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET,
+                buffer_meters=buffer_meters,
+                min_run_coverage=min_run_coverage,
+            )
+            title = f"{area} outings"
+            if year is not None:
+                title = f"{title} · {year}"
+            title = f"{title} · {len(tracks)} outings"
         result = render_track_map(
             tracks,
             output,
@@ -859,16 +944,22 @@ def tracks_visualize_command(
             density_width=density_width,
             density_opacity=density_opacity,
             track_alpha=track_alpha,
+            overlay=overlay,
+            overlay_labels=labels,
         )
     except (OSError, ValueError, RuntimeError) as error:
         console.print(f"Map rendering failed: {error}", style="red")
         raise typer.Exit(1) from error
 
-    console.print(
-        f"Rendered {result.track_count} outings to {result.output_path} "
+    noun = "outing" if result.track_count == 1 else "outings"
+    message = (
+        f"Rendered {result.track_count} {noun} to {result.output_path} "
         f"(density={'on' if result.density else 'off'}, "
-        f"basemap={'on' if result.basemap else 'off'})."
+        f"basemap={'on' if result.basemap else 'off'}"
     )
+    if result.overlay_count:
+        message += f", {result.overlay_count} run-list features"
+    console.print(f"{message}).")
 
 
 def _area_row(summary: AreaSummary) -> tuple[str, str, str, str, str, str, str]:
