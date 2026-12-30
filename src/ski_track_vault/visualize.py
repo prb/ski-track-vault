@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import geopandas as gpd
-from shapely.geometry import Point
+from shapely.geometry import LineString, MultiLineString, Point
 from shapely.geometry.base import BaseGeometry
 
 from ski_track_vault.classification import (
@@ -162,6 +163,51 @@ def load_overlay_features(
     return overlay.to_crs(WEB_MERCATOR)
 
 
+def trim_overlay_to_track(
+    overlay: gpd.GeoDataFrame,
+    track: gpd.GeoDataFrame,
+    *,
+    buffer_m: float,
+    overlap_threshold: float,
+) -> gpd.GeoDataFrame:
+    """Keep overlay features that overlap the activity's buffered corridor.
+
+    Line features use length within the corridor, polygons use area, and
+    points/markers are kept when they fall inside it. A threshold of zero
+    keeps any intersecting feature.
+    """
+    if not 0.0 <= overlap_threshold <= 1.0:
+        raise ValueError("Overlay overlap threshold must be between 0 and 1")
+    if overlay.empty or track.empty:
+        return overlay
+    if overlay.crs is None or track.crs is None:
+        raise ValueError("Overlay and track must both have a CRS")
+
+    track_geometry = track.to_crs(overlay.crs).geometry.union_all()
+    corridor = track_geometry.buffer(buffer_m)
+    keep: list[object] = []
+    for row in overlay.itertuples():
+        geometry = getattr(row, "geometry", None)
+        if not isinstance(geometry, BaseGeometry) or geometry.is_empty:
+            continue
+        if not corridor.intersects(geometry):
+            continue
+        if overlap_threshold == 0.0:
+            keep.append(row.Index)
+            continue
+        if geometry.geom_type in {"LineString", "MultiLineString"}:
+            length = geometry.length
+            fraction = geometry.intersection(corridor).length / length if length else 0.0
+        elif geometry.geom_type in {"Polygon", "MultiPolygon"}:
+            area = geometry.area
+            fraction = geometry.intersection(corridor).area / area if area else 0.0
+        else:
+            fraction = 1.0 if corridor.covers(geometry) else 0.0
+        if fraction >= overlap_threshold:
+            keep.append(row.Index)
+    return overlay.loc[keep].copy()
+
+
 def render_track_map(
     tracks: gpd.GeoDataFrame,
     output_path: Path,
@@ -177,6 +223,7 @@ def render_track_map(
     track_alpha: float = 0.3,
     overlay: gpd.GeoDataFrame | None = None,
     overlay_labels: bool = False,
+    show_direction: bool = False,
 ) -> MapRender:
     """Render tracks and optional density shading to PNG, PDF, or SVG."""
     if tracks.empty:
@@ -247,7 +294,7 @@ def render_track_map(
             if line_mask.any():
                 overlay_frame.loc[line_mask].plot(
                     ax=axis,
-                    color="#2ca02c",
+                    color="#0000ff",
                     linewidth=0.8,
                     alpha=0.75,
                     zorder=1,
@@ -256,7 +303,7 @@ def render_track_map(
                 overlay_frame.loc[polygon_mask].plot(
                     ax=axis,
                     facecolor="none",
-                    edgecolor="#2ca02c",
+                    edgecolor="#0000ff",
                     linewidth=0.8,
                     alpha=0.75,
                     zorder=1,
@@ -264,7 +311,7 @@ def render_track_map(
             if point_mask.any():
                 overlay_frame.loc[point_mask].plot(
                     ax=axis,
-                    color="#2ca02c",
+                    color="#0000ff",
                     markersize=10,
                     alpha=0.75,
                     zorder=1,
@@ -287,7 +334,7 @@ def render_track_map(
                         label_point.y,
                         title,
                         fontsize=7,
-                        color="#1b5e20",
+                        color="#0000cc",
                         ha="center",
                         va="center",
                         zorder=5,
@@ -326,11 +373,13 @@ def render_track_map(
 
         plot_tracks.plot(
             ax=axis,
-            color="#1f77b4",
-            linewidth=0.8,
+            color="#000000" if overlay is not None else "#1f77b4",
+            linewidth=2.0 if overlay is not None else 0.8,
             alpha=track_alpha if density else max(track_alpha, 0.7),
             zorder=3,
         )
+        if show_direction and not plot_tracks.empty:
+            _add_direction_arrow(axis, plot_tracks.geometry.iloc[0])
         if title:
             axis.set_title(title, fontsize=14, pad=12)
         if basemap:
@@ -362,4 +411,35 @@ def render_track_map(
         density=density,
         basemap=basemap,
         overlay_count=len(overlay_frame) if overlay_frame is not None else 0,
+    )
+
+
+def _add_direction_arrow(axis: Any, geometry: BaseGeometry) -> None:
+    """Draw an arrowhead at the end of a track showing travel direction."""
+    if isinstance(geometry, MultiLineString):
+        if not geometry.geoms:
+            return
+        line = geometry.geoms[-1]
+    elif isinstance(geometry, LineString):
+        line = geometry
+    else:
+        return
+    if line.length < 1.0:
+        return
+
+    end = line.interpolate(line.length)
+    start = line.interpolate(max(0.0, line.length - 100.0))
+    if start.distance(end) < 1.0:
+        return
+    axis.annotate(
+        "",
+        xy=(end.x, end.y),
+        xytext=(start.x, start.y),
+        arrowprops={
+            "arrowstyle": "-|>",
+            "color": "#000000",
+            "lw": 2.0,
+            "mutation_scale": 18,
+        },
+        zorder=6,
     )

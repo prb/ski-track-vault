@@ -21,6 +21,7 @@ from ski_track_vault.caltopo import (
 )
 from ski_track_vault.classification import (
     DEFAULT_BUFFER_FEET,
+    FEET_TO_METERS,
     METERS_TO_FEET,
     classify_area_visits,
     classify_tracks,
@@ -745,6 +746,15 @@ def tracks_visualize_command(
             help="Label overlaid run-list features with their titles.",
         ),
     ] = False,
+    overlay_overlap: Annotated[
+        float,
+        typer.Option(
+            "--overlay-overlap",
+            min=0.0,
+            max=100.0,
+            help="Minimum percent of an overlay feature inside the activity corridor.",
+        ),
+    ] = 10.0,
     year: Annotated[
         int | None,
         typer.Option(
@@ -851,6 +861,7 @@ def tracks_visualize_command(
             load_area_tracks,
             load_overlay_features,
             render_track_map,
+            trim_overlay_to_track,
         )
     except ImportError as error:
         console.print(
@@ -912,6 +923,20 @@ def tracks_visualize_command(
                 area=overlay_area,
                 files=overlay_file,
             )
+            buffer_m = (
+                buffer_meters
+                if buffer_meters is not None
+                else (buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET)
+                * FEET_TO_METERS
+            )
+            overlay = trim_overlay_to_track(
+                overlay,
+                tracks,
+                buffer_m=buffer_m,
+                overlap_threshold=overlay_overlap / 100.0,
+            )
+            if overlay.empty:
+                raise ValueError("No run-list features overlap the activity at that threshold")
             track_title = str(tracks.iloc[0]["track_title"])
             local_date = tracks.iloc[0]["local_date"]
             title = track_title
@@ -946,6 +971,7 @@ def tracks_visualize_command(
             track_alpha=track_alpha,
             overlay=overlay,
             overlay_labels=labels,
+            show_direction=activity_id is not None,
         )
     except (OSError, ValueError, RuntimeError) as error:
         console.print(f"Map rendering failed: {error}", style="red")

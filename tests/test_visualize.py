@@ -16,6 +16,7 @@ from ski_track_vault.visualize import (
     load_area_tracks,
     load_overlay_features,
     render_track_map,
+    trim_overlay_to_track,
 )
 
 
@@ -235,6 +236,7 @@ def test_render_track_map_with_run_list_overlay(tmp_path: Path) -> None:
         dpi=100,
         overlay=overlay,
         overlay_labels=True,
+        show_direction=True,
     )
 
     assert result.overlay_count == 3
@@ -297,3 +299,37 @@ def test_cli_visualize_activity_requires_overlay(tmp_path: Path) -> None:
 
     assert result.exit_code == 1
     assert "Choose --overlay-area or --overlay-file" in result.output
+
+
+def test_trim_overlay_to_track_filters_by_overlap_fraction() -> None:
+    track = gpd.GeoDataFrame(
+        geometry=[LineString([(0, 0), (1000, 0)])],
+        crs="EPSG:3857",
+    )
+    overlay = gpd.GeoDataFrame(
+        {"title": ["full", "half", "far", "inside point", "outside point"]},
+        geometry=[
+            LineString([(0, 0), (1000, 0)]),
+            LineString([(500, 0), (1500, 0)]),
+            LineString([(5000, 0), (6000, 0)]),
+            Point(250, 0),
+            Point(5000, 0),
+        ],
+        crs="EPSG:3857",
+    )
+
+    trimmed = trim_overlay_to_track(
+        overlay,
+        track,
+        buffer_m=10.0,
+        overlap_threshold=0.25,
+    )
+    strict = trim_overlay_to_track(
+        overlay,
+        track,
+        buffer_m=10.0,
+        overlap_threshold=0.75,
+    )
+
+    assert trimmed["title"].tolist() == ["full", "half", "inside point"]
+    assert strict["title"].tolist() == ["full", "inside point"]
