@@ -223,7 +223,7 @@ def render_track_map(
     track_alpha: float = 0.3,
     overlay: gpd.GeoDataFrame | None = None,
     overlay_labels: bool = False,
-    show_direction: bool = False,
+    arrow_spacing_m: float | None = None,
 ) -> MapRender:
     """Render tracks and optional density shading to PNG, PDF, or SVG."""
     if tracks.empty:
@@ -378,8 +378,12 @@ def render_track_map(
             alpha=track_alpha if density else max(track_alpha, 0.7),
             zorder=3,
         )
-        if show_direction and not plot_tracks.empty:
-            _add_direction_arrow(axis, plot_tracks.geometry.iloc[0])
+        if arrow_spacing_m is not None and not plot_tracks.empty:
+            _add_direction_arrows(
+                axis,
+                plot_tracks.geometry.iloc[0],
+                arrow_spacing_m,
+            )
         if title:
             axis.set_title(title, fontsize=14, pad=12)
         if basemap:
@@ -414,32 +418,52 @@ def render_track_map(
     )
 
 
-def _add_direction_arrow(axis: Any, geometry: BaseGeometry) -> None:
-    """Draw an arrowhead at the end of a track showing travel direction."""
+def _arrow_positions(length: float, spacing_m: float) -> list[float]:
+    """Return distances along a line for direction arrowheads."""
+    if length <= 0 or spacing_m <= 0:
+        return []
+    positions: list[float] = []
+    current = spacing_m
+    while current < length:
+        positions.append(current)
+        current += spacing_m
+    if not positions:
+        return [length]
+    if length - positions[-1] <= spacing_m * 0.25:
+        positions[-1] = length
+    else:
+        positions.append(length)
+    return positions
+
+
+def _add_direction_arrows(
+    axis: Any,
+    geometry: BaseGeometry,
+    spacing_m: float,
+) -> None:
+    """Draw arrowheads along a track at a regular spacing."""
     if isinstance(geometry, MultiLineString):
-        if not geometry.geoms:
-            return
-        line = geometry.geoms[-1]
+        lines = list(geometry.geoms)
     elif isinstance(geometry, LineString):
-        line = geometry
+        lines = [geometry]
     else:
         return
-    if line.length < 1.0:
-        return
 
-    end = line.interpolate(line.length)
-    start = line.interpolate(max(0.0, line.length - 100.0))
-    if start.distance(end) < 1.0:
-        return
-    axis.annotate(
-        "",
-        xy=(end.x, end.y),
-        xytext=(start.x, start.y),
-        arrowprops={
-            "arrowstyle": "-|>",
-            "color": "#000000",
-            "lw": 2.0,
-            "mutation_scale": 18,
-        },
-        zorder=6,
-    )
+    for line in lines:
+        for position in _arrow_positions(line.length, spacing_m):
+            end = line.interpolate(position)
+            start = line.interpolate(max(0.0, position - min(100.0, spacing_m / 2)))
+            if start.distance(end) < 1.0:
+                continue
+            axis.annotate(
+                "",
+                xy=(end.x, end.y),
+                xytext=(start.x, start.y),
+                arrowprops={
+                    "arrowstyle": "-|>",
+                    "color": "#000000",
+                    "lw": 2.0,
+                    "mutation_scale": 18,
+                },
+                zorder=6,
+            )

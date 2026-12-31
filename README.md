@@ -185,13 +185,13 @@ The map uses the same area assignment as `tracks report`. `--year` filters by St
 To map a single activity with runs, markers, and polygons from the run lists:
 
 ```bash
-uv run ski-vault tracks visualize --activity-id 123456789 --overlay-area Crystal --no-density --output scratch/activity.png
+uv run ski-vault tracks visualize --activity-id 123456789 --overlay-area Crystal --no-density --arrows dense --output scratch/activity.png
 uv run ski-vault tracks visualize --activity-id 123456789 --overlay-file Crystal_Area_Tours.json --labels --output scratch/activity_labeled.pdf
 ```
 
 `--overlay-area` includes every run-list file assigned to that broad area; `--overlay-file` selects an exact source filename and can be repeated. The overlay draws lines, polygons, and markers, with `--labels` adding feature titles. Activity maps require at least one overlay option.
 
-Overlay features are trimmed to the activity's buffered corridor. `--overlay-overlap` sets the minimum percentage of each line or polygon that must fall inside the corridor (default 10%); use 0 to keep any intersecting feature. Points are kept when they fall inside. `--buffer-feet` and `--buffer-meters` set the corridor width, defaulting to 200 feet/60.96 m. The activity is drawn as a 2-point black line with an arrowhead at the end, and run-list features are blue.
+Overlay features are trimmed to the activity's buffered corridor. `--overlay-overlap` sets the minimum percentage of each line or polygon that must fall inside the corridor (default 10%); use 0 to keep any intersecting feature. Points are kept when they fall inside. `--buffer-feet` and `--buffer-meters` set the corridor width, defaulting to 200 feet/60.96 m. The activity is drawn as a 2-point black line, and run-list features are blue. `--arrows` places direction arrowheads along the activity: `sparse` every 1000 m (the default for activity maps), `dense` every 250 m, or `off`.
 
 A topo basemap is fetched from OpenTopoMap by default, so rendering needs network access and the output carries OpenTopoMap/OpenStreetMap attribution. Use `--no-basemap` for offline rendering. Output can be PNG, PDF, or SVG; `--dpi` controls raster resolution. Keep generated maps in `scratch/`, since they contain private track data.
 

@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 from ski_track_vault.cli import app
 from ski_track_vault.storage import build_run_lists_table
 from ski_track_vault.visualize import (
+    _arrow_positions,
     load_activity_track,
     load_area_tracks,
     load_overlay_features,
@@ -236,7 +237,7 @@ def test_render_track_map_with_run_list_overlay(tmp_path: Path) -> None:
         dpi=100,
         overlay=overlay,
         overlay_labels=True,
-        show_direction=True,
+        arrow_spacing_m=250.0,
     )
 
     assert result.overlay_count == 3
@@ -333,3 +334,10 @@ def test_trim_overlay_to_track_filters_by_overlap_fraction() -> None:
 
     assert trimmed["title"].tolist() == ["full", "half", "inside point"]
     assert strict["title"].tolist() == ["full", "inside point"]
+
+
+def test_arrow_positions_support_sparse_and_dense_rates() -> None:
+    assert _arrow_positions(1000.0, 250.0) == [250.0, 500.0, 750.0, 1000.0]
+    assert _arrow_positions(1000.0, 1000.0) == [1000.0]
+    assert _arrow_positions(100.0, 250.0) == [100.0]
+    assert _arrow_positions(1050.0, 250.0) == [250.0, 500.0, 750.0, 1050.0]

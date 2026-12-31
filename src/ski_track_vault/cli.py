@@ -746,6 +746,13 @@ def tracks_visualize_command(
             help="Label overlaid run-list features with their titles.",
         ),
     ] = False,
+    arrows: Annotated[
+        str,
+        typer.Option(
+            "--arrows",
+            help="Direction arrowheads for activity maps: off, sparse, dense.",
+        ),
+    ] = "sparse",
     overlay_overlap: Annotated[
         float,
         typer.Option(
@@ -904,6 +911,14 @@ def tracks_visualize_command(
             )
             raise typer.Exit(1)
 
+    arrow_spacings = {"off": None, "sparse": 1000.0, "dense": 250.0}
+    if arrows not in arrow_spacings:
+        console.print(
+            "--arrows must be one of: off, sparse, dense.",
+            style="red",
+        )
+        raise typer.Exit(1)
+
     if buffer_feet is not None and buffer_meters is not None:
         console.print("Use only one of --buffer-feet and --buffer-meters.", style="red")
         raise typer.Exit(1)
@@ -971,7 +986,7 @@ def tracks_visualize_command(
             track_alpha=track_alpha,
             overlay=overlay,
             overlay_labels=labels,
-            show_direction=activity_id is not None,
+            arrow_spacing_m=arrow_spacings[arrows] if activity_id is not None else None,
         )
     except (OSError, ValueError, RuntimeError) as error:
         console.print(f"Map rendering failed: {error}", style="red")
