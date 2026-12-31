@@ -21,6 +21,7 @@ from ski_track_vault.caltopo import (
 )
 from ski_track_vault.classification import (
     DEFAULT_BUFFER_FEET,
+    FEET_TO_METERS,
     METERS_TO_FEET,
     classify_area_visits,
     classify_tracks,
@@ -709,6 +710,297 @@ def areas_sync_command(
         console.print(f"  {filename}")
     if result.updated and not dry_run:
         console.print("Run 'uv run ski-vault storage build' to refresh derived tables.")
+
+
+@tracks_app.command("visualize")
+def tracks_visualize_command(
+    area: Annotated[
+        str | None,
+        typer.Option("--area", help="Broad area to map, such as Crystal or Snoqualmie."),
+    ] = None,
+    activity_id: Annotated[
+        int | None,
+        typer.Option(
+            "--activity-id",
+            help="Map one activity instead of all outings in an area.",
+        ),
+    ] = None,
+    overlay_area: Annotated[
+        str | None,
+        typer.Option(
+            "--overlay-area",
+            help="Include run-list elements for a broad area (with --activity-id).",
+        ),
+    ] = None,
+    overlay_file: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--overlay-file",
+            help="Include a run-list source file; repeat for multiple files.",
+        ),
+    ] = None,
+    labels: Annotated[
+        bool,
+        typer.Option(
+            "--labels/--no-labels",
+            help="Label overlaid run-list features with their titles.",
+        ),
+    ] = False,
+    arrows: Annotated[
+        str,
+        typer.Option(
+            "--arrows",
+            help="Direction arrowheads for activity maps: off, sparse, dense.",
+        ),
+    ] = "sparse",
+    overlay_overlap: Annotated[
+        float,
+        typer.Option(
+            "--overlay-overlap",
+            min=0.0,
+            max=100.0,
+            help="Minimum percent of an overlay feature inside the activity corridor.",
+        ),
+    ] = 10.0,
+    year: Annotated[
+        int | None,
+        typer.Option(
+            "--year",
+            min=1900,
+            max=2100,
+            help="Only include outings from this local calendar year.",
+        ),
+    ] = None,
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="PNG, PDF, or SVG map path."),
+    ] = Path("scratch/track_map.png"),
+    density: Annotated[
+        bool,
+        typer.Option(
+            "--density/--no-density",
+            help="Overlay a Datashader density surface.",
+        ),
+    ] = True,
+    basemap: Annotated[
+        bool,
+        typer.Option(
+            "--basemap/--no-basemap",
+            help="Fetch an OpenTopoMap basemap (disable for offline rendering).",
+        ),
+    ] = True,
+    width: Annotated[
+        float,
+        typer.Option("--width-inches", min=1.0, help="Figure width in inches."),
+    ] = 12.0,
+    height: Annotated[
+        float,
+        typer.Option("--height-inches", min=1.0, help="Figure height in inches."),
+    ] = 9.0,
+    dpi: Annotated[
+        int,
+        typer.Option("--dpi", min=50, help="Raster resolution for PNG and PDF output."),
+    ] = 200,
+    density_width: Annotated[
+        int,
+        typer.Option(
+            "--density-width",
+            min=64,
+            help="Density raster width in pixels.",
+        ),
+    ] = 1200,
+    density_opacity: Annotated[
+        float,
+        typer.Option(
+            "--density-opacity",
+            min=0.0,
+            max=1.0,
+            help="Opacity of the density layer.",
+        ),
+    ] = 0.8,
+    track_alpha: Annotated[
+        float,
+        typer.Option(
+            "--track-alpha",
+            min=0.0,
+            max=1.0,
+            help="Opacity of the track lines.",
+        ),
+    ] = 0.3,
+    buffer_feet: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-feet",
+            min=0.0,
+            help="Match tolerance in feet. Defaults to 200 ft (60.96 m).",
+        ),
+    ] = None,
+    buffer_meters: Annotated[
+        float | None,
+        typer.Option(
+            "--buffer-meters",
+            min=0.0,
+            help="Match tolerance in meters; overrides --buffer-feet.",
+        ),
+    ] = None,
+    min_run_coverage: Annotated[
+        float,
+        typer.Option(
+            "--min-run-coverage",
+            min=0.0,
+            max=1.0,
+            help="Assign an area only when at least one run is covered this much.",
+        ),
+    ] = 0.0,
+    derived_dir: Annotated[
+        Path | None,
+        typer.Option("--derived-dir", help="Directory containing derived Parquet tables."),
+    ] = None,
+    areas_dir: Annotated[
+        Path | None,
+        typer.Option("--areas-dir", help="Directory containing source GeoJSON run lists."),
+    ] = None,
+) -> None:
+    """Render an area's outings as a static map with optional density shading."""
+    try:
+        from ski_track_vault.visualize import (
+            load_activity_track,
+            load_area_tracks,
+            load_overlay_features,
+            render_track_map,
+            trim_overlay_to_track,
+        )
+    except ImportError as error:
+        console.print(
+            "Visualization dependencies are missing. Run 'uv sync --extra viz'.",
+            style="red",
+        )
+        raise typer.Exit(1) from error
+
+    if activity_id is None:
+        if area is None:
+            console.print(
+                "Use --area for all outings or --activity-id for one outing.",
+                style="red",
+            )
+            raise typer.Exit(1)
+        if overlay_area is not None or overlay_file:
+            console.print(
+                "--overlay-area and --overlay-file require --activity-id.",
+                style="red",
+            )
+            raise typer.Exit(1)
+    else:
+        if area is not None:
+            console.print(
+                "--area cannot be combined with --activity-id; use --overlay-area "
+                "to choose the run-list elements.",
+                style="red",
+            )
+            raise typer.Exit(1)
+        if year is not None:
+            console.print(
+                "--year cannot be combined with --activity-id.",
+                style="red",
+            )
+            raise typer.Exit(1)
+        if overlay_area is None and not overlay_file:
+            console.print(
+                "Choose --overlay-area or --overlay-file to include run-list elements.",
+                style="red",
+            )
+            raise typer.Exit(1)
+
+    arrow_spacings = {"off": None, "sparse": 1000.0, "dense": 250.0}
+    if arrows not in arrow_spacings:
+        console.print(
+            "--arrows must be one of: off, sparse, dense.",
+            style="red",
+        )
+        raise typer.Exit(1)
+
+    if buffer_feet is not None and buffer_meters is not None:
+        console.print("Use only one of --buffer-feet and --buffer-meters.", style="red")
+        raise typer.Exit(1)
+    if buffer_feet is None and buffer_meters is None:
+        buffer_feet = DEFAULT_BUFFER_FEET
+
+    settings = Settings()
+    try:
+        overlay = None
+        if activity_id is not None:
+            tracks = load_activity_track(
+                derived_dir or settings.derived_dir,
+                activity_id,
+            )
+            overlay = load_overlay_features(
+                derived_dir or settings.derived_dir,
+                area=overlay_area,
+                files=overlay_file,
+            )
+            buffer_m = (
+                buffer_meters
+                if buffer_meters is not None
+                else (buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET)
+                * FEET_TO_METERS
+            )
+            overlay = trim_overlay_to_track(
+                overlay,
+                tracks,
+                buffer_m=buffer_m,
+                overlap_threshold=overlay_overlap / 100.0,
+            )
+            if overlay.empty:
+                raise ValueError("No run-list features overlap the activity at that threshold")
+            track_title = str(tracks.iloc[0]["track_title"])
+            local_date = tracks.iloc[0]["local_date"]
+            title = track_title
+            if local_date is not None:
+                title = f"{title} · {local_date}"
+            title = f"{title} · 1 outing"
+        else:
+            tracks = load_area_tracks(
+                derived_dir or settings.derived_dir,
+                areas_dir or settings.areas_dir,
+                area or "",
+                year=year,
+                buffer_feet=buffer_feet if buffer_feet is not None else DEFAULT_BUFFER_FEET,
+                buffer_meters=buffer_meters,
+                min_run_coverage=min_run_coverage,
+            )
+            title = f"{area} outings"
+            if year is not None:
+                title = f"{title} · {year}"
+            title = f"{title} · {len(tracks)} outings"
+        result = render_track_map(
+            tracks,
+            output,
+            title=title,
+            density=density,
+            basemap=basemap,
+            width_inches=width,
+            height_inches=height,
+            dpi=dpi,
+            density_width=density_width,
+            density_opacity=density_opacity,
+            track_alpha=track_alpha,
+            overlay=overlay,
+            overlay_labels=labels,
+            arrow_spacing_m=arrow_spacings[arrows] if activity_id is not None else None,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        console.print(f"Map rendering failed: {error}", style="red")
+        raise typer.Exit(1) from error
+
+    noun = "outing" if result.track_count == 1 else "outings"
+    message = (
+        f"Rendered {result.track_count} {noun} to {result.output_path} "
+        f"(density={'on' if result.density else 'off'}, "
+        f"basemap={'on' if result.basemap else 'off'}"
+    )
+    if result.overlay_count:
+        message += f", {result.overlay_count} run-list features"
+    console.print(f"{message}).")
 
 
 def _area_row(summary: AreaSummary) -> tuple[str, str, str, str, str, str, str]:

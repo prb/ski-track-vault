@@ -29,6 +29,12 @@ For notebooks and plotting, also install the optional exploration tools:
 uv sync --extra dev --extra explore
 ```
 
+For static track maps, install the visualization tools:
+
+```bash
+uv sync --extra viz
+```
+
 Register a Strava API application at <https://www.strava.com/settings/api>. Set its **Authorization Callback Domain** to `127.0.0.1`. Put the credentials in your environment, a gitignored `.env` file, or a gitignored `STRAVA_CONFIG.secret` file:
 
 ```bash
@@ -52,6 +58,7 @@ uv run ski-vault storage build     # rebuild Parquet tables and DuckDB views
 uv run ski-vault tracks classify --local-date 2025-01-02 --direction
 uv run ski-vault tracks areas
 uv run ski-vault tracks report
+uv run ski-vault tracks visualize --area Crystal --output scratch/crystal.png
 ```
 
 `strava sync` defaults to `BackcountrySki`; repeat `--sport-type` for other sports. It writes raw activity JSON, streams, and generated GPX under `data/strava-raw`. Run `storage build` after syncing so the classification and report commands see the new tracks.
@@ -165,6 +172,29 @@ Total outings come from `activities.parquet`, including activities without a GPS
 
 Area outings use the same fast spatial match as `tracks areas`, grouped into broad areas. `Crystal_Area_Tours.json` and `Scott_s_opus__you_will_need_skins.json` map to **Crystal**, and `Snoqualmie_Area_Tours.json` maps to **Snoqualmie**. Other files fall back to their filename. Each outing counts once in the yearly total and once per area, so an outing matching multiple areas appears in each; unmatched outings and their vertical gain are shown separately.
 
+Render a static map of an area's outings:
+
+```bash
+uv run ski-vault tracks visualize --area Crystal --output scratch/crystal.png
+uv run ski-vault tracks visualize --area Crystal --year 2025 --output scratch/crystal_2025.pdf
+uv run ski-vault tracks visualize --area Snoqualmie --no-basemap --no-density --output scratch/snoqualmie.svg
+```
+
+The map uses the same area assignment as `tracks report`. `--year` filters by Strava local calendar year. The default output includes a Datashader density layer over the track lines; use `--no-density` for lines only. `--density-width` controls raster resolution, and `--density-opacity` and `--track-alpha` control the overlay.
+
+To map a single activity with runs, markers, and polygons from the run lists:
+
+```bash
+uv run ski-vault tracks visualize --activity-id 123456789 --overlay-area Crystal --no-density --arrows dense --output scratch/activity.png
+uv run ski-vault tracks visualize --activity-id 123456789 --overlay-file Crystal_Area_Tours.json --labels --output scratch/activity_labeled.pdf
+```
+
+`--overlay-area` includes every run-list file assigned to that broad area; `--overlay-file` selects an exact source filename and can be repeated. The overlay draws lines, polygons, and markers, with `--labels` adding feature titles. Activity maps require at least one overlay option.
+
+Overlay features are trimmed to the activity's buffered corridor. `--overlay-overlap` sets the minimum percentage of each line or polygon that must fall inside the corridor (default 10%); use 0 to keep any intersecting feature. Points are kept when they fall inside. `--buffer-feet` and `--buffer-meters` set the corridor width, defaulting to 200 feet/60.96 m. The activity is drawn as a 2-point black line, and run-list features are blue. `--arrows` places direction arrowheads along the activity: `sparse` every 1000 m (the default for activity maps), `dense` every 250 m, or `off`.
+
+A topo basemap is fetched from OpenTopoMap by default, so rendering needs network access and the output carries OpenTopoMap/OpenStreetMap attribution. Use `--no-basemap` for offline rendering. Output can be PNG, PDF, or SVG; `--dpi` controls raster resolution. Keep generated maps in `scratch/`, since they contain private track data.
+
 Summarize the local GeoJSON run lists and check their geometries:
 
 ```bash
@@ -201,7 +231,8 @@ scratch/
 ├── area_summary.json
 ├── track_classification.json
 ├── track_areas.json
-└── outing_report.json
+├── outing_report.json
+└── track_map.png
 ```
 
 The `tracks` table uses 2D LineStrings for spatial intersections. Elevation and sensor data remain in the raw GPX and streams. `run_lists` keeps its source filename and the complete source properties as JSON so overlapping run-list files remain distinguishable.
